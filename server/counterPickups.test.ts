@@ -282,6 +282,26 @@ describe("counter-to-customer optical pickup contract", () => {
     expect(input() as Record<string, unknown>).not.toHaveProperty("estimatedPickups");
   });
 
+  it("allows recalibration of an empty day and pins its policy after the first recorded window", async () => {
+    const store = new Store();
+    installNativeLedger(store, nativeObservation());
+    const reader = async () => photo();
+    const emptyWithOldZone = (sequence: number) => {
+      const document: CounterPickupDocument = JSON.parse(input([], sequence).documentJson);
+      document.policyJson = canonical({ ...policy, sourceZoneSha256: "9".repeat(64) });
+      document.policySha256 = hashText(document.policyJson);
+      const documentJson = canonical(document);
+      return { sequence, documentJson, documentSha256: hashText(documentJson) };
+    };
+    await saveCounterPickups(store, emptyWithOldZone(1), STORE, "America/Mazatlan", reader, NOW);
+    await expect(saveCounterPickups(store, input([record()], 2), STORE, "America/Mazatlan", reader, NOW))
+      .resolves.toMatchObject({ receipt: { recordsPersisted: 1, sequence: 2 } });
+    await expect(saveCounterPickups(store, emptyWithOldZone(3), STORE, "America/Mazatlan", reader, NOW))
+      .rejects.toThrow("counter_pickup_policy_or_scope_changed");
+    await expect(readCounterPickups(store, STORE, DEVICE, DAY, "America/Mazatlan", reader, NOW))
+      .resolves.toMatchObject({ recordsPersisted: 1, sequence: 2 });
+  });
+
   it("uses create-only then strong revision readback without creating sales, counts, images, or review actions", async () => {
     const store = new Store();
     installNativeLedger(store, nativeObservation());
