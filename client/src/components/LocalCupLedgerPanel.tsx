@@ -1,3 +1,4 @@
+import { GlassObservations } from "./GlassObservations";
 import React from "react";
 import { receptionView } from "@/lib/cameraReceptionPresentation";
 import { liveQueryState } from "@/lib/dashboardLiveState";
@@ -18,6 +19,7 @@ export function LocalCupLedgerPanel({businessDate}:{businessDate:string}) {
     <p className="text-xs uppercase tracking-[0.2em] text-[#52665f]">Detector local · sin IA generativa</p>
     <h2 className="mt-2 font-serif text-2xl text-[#24332f]">Cámara: detecciones y tamaños recibidos</h2>
     <p className="mt-3 text-sm leading-6 text-[#56635d]">{businessDate} · Actualización automática cada 5 segundos. Estos registros no dependen del cierre manual. Una detección no demuestra una venta ni una entrega única.</p>
+    <GlassObservations businessDate={businessDate} />
     {query.isLoading && !data?<p className="mt-4 text-sm">Consultando el registro local recibido…</p>:
      query.error && !data?<p role="status" className="mt-4 text-sm text-[#8a4343]">No se pudo verificar la sincronización del registro. Los datos locales se conservan; no se presentan como cero.</p>:
      !data?<p role="status" className="mt-4 text-sm text-[#805e2f]">{view.state==="wrong_date" ? "La respuesta corresponde a otra fecha; no se mezclan jornadas." : view.state==="invalid" ? "La respuesta de cámara no es verificable; no se sustituyen datos por ceros." : "Sin registro de detecciones recibido para esta fecha. Esto no significa cero copas."}</p>:<>

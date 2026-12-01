@@ -1,0 +1,17 @@
+{
+  "storeId": 1,
+  "deviceId": "38395f07-90c9-4ab4-a47e-a8881a3498fb",
+  "modelSha256": "aa6da19ac78719f0cf7249528bf0fd5652f1a2d971765544e9635d67dc438050",
+  "trials": [
+    {
+      "eventId": "d92a5c06bf75556c91e34767b76b69a3ce93a444f619939327611b4822948dae",
+      "size": "chico",
+      "secondImageSha256": "fb941445af8091281ec283936eaae2e22733527b5b8908c2e5de66d0c7b6dfa9"
+    },
+    {
+      "eventId": "8d123261cb7e5ccb360edbd22d06edbec6b3144196182dcd9c1a527cffa14607",
+      "size": "mediano",
+      "secondImageSha256": "2cb02fbadfd7dcb98c9b19375f3b3093476e302005c6f0a6674d1c85f4fb8271"
+    }
+  ]
+}
