@@ -35,6 +35,19 @@ describe("glass observations", () => {
     expect((await glassDayView(store, 1, a.deviceId, a.businessDate, tz)).total).toBe(2);
     await expect(saveGlassObservation(store, 1, tz, { ...a, size: "mediano" })).rejects.toThrow("conflict");
   });
+  it("creates conditionally before a fresh read of a new private key", async () => {
+    const { store, example } = setup();
+    const protectedStore: LocalLedgerBlobStore = {
+      ...store,
+      async read(key) {
+        const result = await store.read(key);
+        if (!result) throw new Error("storage_get_403");
+        return result;
+      },
+    };
+    const record = example("a".repeat(64));
+    expect((await saveGlassObservation(protectedStore, 1, tz, record)).record).toEqual(record);
+  });
   it("rejects a repeated image, uncalibrated store and inconsistent business date", async () => {
     const { store, example } = setup(); const a = example("a".repeat(64));
     for (const record of [{ ...a, secondImageSha256: a.firstImageSha256 }, { ...a, businessDate: "2020-12-01" }])

@@ -35,8 +35,12 @@ function verify(record: GlassRecord, storeId: number, timezone: string) {
     throw new Error("glass_trial_mismatch");
 }
 
+function glassKey(storeId: number, deviceId: string, day: string) {
+  return `glass-observations/v1/store-${storeId}/${deviceId}/${day}.json`;
+}
+
 async function loadDay(store: LocalLedgerBlobStore, storeId: number, deviceId: string, day: string, tz: string) {
-  const key = `glass-observations/v1/store-${storeId}/${deviceId}/${day}.json`;
+  const key = glassKey(storeId, deviceId, day);
   const raw = await store.read(key);
   const document = raw ? fileSchema.parse(JSON.parse(raw.text)) :
     { version: 1 as const, storeId, deviceId, businessDate: day, records: [] as GlassRecord[] };
@@ -55,6 +59,13 @@ async function loadDay(store: LocalLedgerBlobStore, storeId: number, deviceId: s
 export async function saveGlassObservation(store: LocalLedgerBlobStore, storeId: number, tz: string, input: GlassRecord) {
   const record = glassRecordSchema.parse(input);
   verify(record, storeId, tz);
+  const initial = { version: 1, storeId, deviceId: record.deviceId, businessDate: record.businessDate, records: [record] };
+  // An unreadable, not-yet-created storage key may return 403. Only a conditional PUT can establish its first row.
+  try {
+    await store.compareAndPut(glassKey(storeId, record.deviceId, record.businessDate), JSON.stringify(initial), null);
+  } catch (error) {
+    if (!(error instanceof LedgerConflict)) throw error;
+  }
   for (let attempt = 0; attempt < 4; attempt++) {
     const { key, etag, document } = await loadDay(store, storeId, record.deviceId, record.businessDate, tz);
     const existing = document.records.find(row => row.eventId === record.eventId);
