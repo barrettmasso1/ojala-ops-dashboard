@@ -1,0 +1,20 @@
+[Unit]
+Description=OJALÁ calibrated glass observations at the display case
+After=network-online.target ojala-emergency-collector.service
+PartOf=ojala-emergency.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=PYTHONPATH=/tmp/externo/home-ojala/ojala-active-evidence-20261017/recovery-debug-20261102/agent/ledger-code
+ExecStart=/tmp/externo/home-ojala/frigate/training/.venv/bin/python -B %h/.local/share/ojala-glass-sizes/glass_worker.py --model %h/.local/share/ojala-glass-sizes/references/model.json --database /tmp/externo/home-ojala/ojala-active-evidence-20261017/recovery-debug-20261102/agent/glass-state/observations.sqlite3 --config /tmp/externo/home-ojala/ojala-active-evidence-20261017/recovery-debug-20261102/agent/ledger-config.private.json
+Restart=on-failure
+RestartSec=15
+Nice=15
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=ojala-emergency.target

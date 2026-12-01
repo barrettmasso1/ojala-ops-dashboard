@@ -39,8 +39,9 @@ async function limitedText(response:Response,max:number) {
 }
 /** Private platform credentials stay on the application server. No browser or AI. */
 export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
+  protected acceptsKey(key:string) { return safeKey(key); }
   async read(key:string) {
-    if(!safeKey(key))throw Error("invalid_ledger_storage_key");
+    if(!this.acceptsKey(key))throw Error("invalid_ledger_storage_key");
     const signed=await storageGetSignedUrl(key);
     const r=await fetch(safeReadUrl(signed),{method:"GET",headers:{"Accept-Encoding":"identity","Cache-Control":"no-cache, no-store, max-age=0"},redirect:"error",cache:"no-store",signal:AbortSignal.timeout(15000)});
     if(r.status===404)return null;
@@ -51,7 +52,7 @@ export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
     return {text:await limitedText(r,MAX_LOCAL_LEDGER_BYTES*3),etag};
   }
   async compareAndPut(key:string,text:string,expectedEtag:string|null) {
-    if(!safeKey(key)||Buffer.byteLength(text)>MAX_LOCAL_LEDGER_BYTES*3)throw Error("invalid_ledger_storage_write");
+    if(!this.acceptsKey(key)||Buffer.byteLength(text)>MAX_LOCAL_LEDGER_BYTES*3)throw Error("invalid_ledger_storage_write");
     if(!ENV.forgeApiUrl||!ENV.forgeApiKey)throw Error("ledger_storage_not_configured");
     const presign=new URL("v1/storage/presign/put",ENV.forgeApiUrl.replace(/\/+$/,"")+"/");presign.searchParams.set("path",key);
     const p=await fetch(presign,{headers:{Authorization:`Bearer ${ENV.forgeApiKey}`},redirect:"error",cache:"no-store",signal:AbortSignal.timeout(15000)});
@@ -67,6 +68,12 @@ export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
 }
 
 /** Same private platform adapter and conditional-write policy, in a separate namespace. */
+export class PlatformGlassStore extends PlatformLocalLedgerStore {
+  protected acceptsKey(key:string) {
+    return /^glass-observations\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
+  }
+}
+
 export class PlatformDirectionalHandoffStore implements LocalLedgerBlobStore {
   async read(key:string) {
     if(safeKey(key))return new PlatformLocalLedgerStore().read(key);

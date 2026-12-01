@@ -1,7 +1,8 @@
+import { glassDayView, glassRecordSchema, saveGlassObservation } from "./glassObservations";
 import counterSizeCalibration from "./counterSizeCalibration.json";
 import {NATIVE_EVIDENCE_PROTOCOL,NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,NATIVE_LOCAL_PROOF_MODEL,nativeEvidenceIdentity,nativeEvidenceUpload,requireEvidenceObservation,validateNativeEvidence,localEvidenceSource,nativeEvidenceReceipt,isNativeLocalEvidenceSource,buildNativeAutomaticValidationProof} from "./nativeLocalEvidence";
 import { LOCAL_LEDGER_PROTOCOL, localLedgerInputSchema, parseLocalLedger } from "./localCupLedger";
-import { PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
+import { PlatformGlassStore, PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
 import { DIRECTIONAL_HANDOFF_PROTOCOL, DIRECTIONAL_HANDOFF_RECEIPT_PROTOCOL, directionalHandoffInputSchema, readDirectionalHandoffReceipt, readDirectionalHandoffs, saveDirectionalHandoffs } from "./directionalHandoff";
 import { COUNTER_PICKUP_PROTOCOL, COUNTER_PICKUP_RECEIPT_PROTOCOL, counterPickupInputSchema, readCounterPickupReceipt, readCounterPickups, saveCounterPickups, type CounterPickupPhotoReader } from "./counterPickups";
 import { ComparisonSourcesConflict, comparisonBusinessDateSchema, independentManualComparisonInputSchema, readComparisonSources, saveIndependentManualComparison, saveShopifyComparison, shopifyComparisonInputSchema } from "./comparisonSources";
@@ -567,6 +568,20 @@ async function processHandoffVisualEvent(input: {
   return analyzePersistedHandoffVisual(event, { storeId: input.storeId, cameraName: input.metadata.camera });
 }
 
+const glassMachine = publicProcedure.input(z.object({ apiKey: z.string().min(1).max(2048) }))
+  .use(async ({ ctx, input, next }) => {
+    const client = credentialClientKey(ctx.req);
+    enforceCredentialRateLimit("frigate", client);
+    const store = await resolveFrigateStore(input.apiKey);
+    if (!store) {
+      recordCredentialFailure("frigate", client);
+      throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorized" });
+    }
+    clearCredentialFailures("frigate", client);
+    return next({ ctx: { glassStore: store } });
+  });
+const glassDayInput = z.object({ businessDate: requiredBusinessDateSchema, deviceId: z.string().uuid() });
+
 export const appRouter = router({
   system: systemRouter,
   storeAdmin: storeAdminRouter,
@@ -893,6 +908,12 @@ export const appRouter = router({
       }),
   }),
   frigate: router({
+    submitGlassObservation: glassMachine.input(z.object({ record: glassRecordSchema })).mutation(async ({ctx,input}) => {
+      return saveGlassObservation(new PlatformGlassStore(), ctx.glassStore.id, ctx.glassStore.timezone, input.record);
+    }),
+    glassDayReceipt: glassMachine.input(glassDayInput).mutation(async ({ctx,input}) => {
+      return glassDayView(new PlatformGlassStore(), ctx.glassStore.id, input.deviceId, input.businessDate, ctx.glassStore.timezone);
+    }),
     submitCounts: publicProcedure
       .input(z.object({
         apiKey: z.string().min(1),
@@ -1503,6 +1524,11 @@ export const appRouter = router({
           }),
         }));
       }),
+    glassObservations: adminProcedure.input(glassDayInput).query(async ({ctx,input}) => {
+      const store = await getActiveStoreById(ctx.user.storeId);
+      if (!store) throw new TRPCError({code: "FORBIDDEN", message: "Store unavailable"});
+      return glassDayView(new PlatformGlassStore(), store.id, input.deviceId, input.businessDate, store.timezone);
+    }),
     localCupLedger: adminProcedure
       .input(z.object({businessDate:requiredBusinessDateSchema,deviceId:z.string().uuid()}))
       .query(async ({ctx,input}) => {
