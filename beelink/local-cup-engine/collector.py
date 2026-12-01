@@ -116,6 +116,15 @@ class Collector:
                             previous=self.db.db.execute('SELECT payload FROM observations WHERE id=?',(track['observationId'],)).fetchone()
                             if previous:proof=json.loads(previous['payload']).get('sameFrameEvidence')
                         assessment=self.size_runtime.assess(track,proof)
+                        folder=os.environ.get('OJALA_COUNTER_SIZE_CACHE')
+                        if not assessment and folder and proof:
+                            from counter_cache import staged_counter_size
+                            assessment=staged_counter_size(folder,track,proof)
+                            if not assessment:
+                                old=self.db.db.execute('SELECT payload FROM observations WHERE id=?',(track['observationId'],)).fetchone()
+                                prior=json.loads(old['payload']).get('sizeAssessment',{}) if old else {}
+                                if prior.get('classifierVersion')=='ojala_counter_references_v1' and prior.get('imageSha256')==proof['imageSha256']:
+                                    assessment=prior
                         if assessment:
                             track['size']=assessment['size']
                             if assessment.get('basis')=='owner_confirmed_reference':
