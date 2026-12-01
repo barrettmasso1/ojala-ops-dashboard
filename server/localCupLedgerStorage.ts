@@ -1,3 +1,4 @@
+import counterCalibration from "./counterSizeCalibration.json";
 import { ENV } from "./_core/env";
 import { storageGetSignedUrl } from "./storage";
 import { checkStored, compareRevision, ledgerStorageKey, localLedgerReceipt, parseLocalLedger, storedLedger, summarizeLocalLedger, MAX_LOCAL_LEDGER_BYTES, type LocalObservation, type ParsedLocalLedger } from "./localCupLedger";
@@ -160,6 +161,7 @@ export class PlatformComparisonSourcesStore implements LocalLedgerBlobStore {
 
 export async function saveLocalLedger(store:LocalLedgerBlobStore,p:ParsedLocalLedger,storeId:number,timeZone:string) {
   const key=ledgerStorageKey(storeId,p.document.deviceId,p.document.businessDate);
+  if (storeId!==counterCalibration.storeId && p.observations.some(o=>o.sizeAssessment?.classifierVersion==="ojala_counter_references_v1")) throw Error("counter_calibration_store");
   const next=storedLedger(p,storeId);
   await validateProvisionalReferences(store,p,storeId,timeZone);
   let action:"create"|"update"|"already_persisted";

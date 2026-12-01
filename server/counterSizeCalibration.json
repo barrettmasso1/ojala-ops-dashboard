@@ -1,0 +1,53 @@
+{
+  "modelSha256": "ef96131c311048c673343e5cdc35f551e3beaa2d9bae4209ea0980518431783c",
+  "binding": {
+    "cameraName": "handoff",
+    "detectorModelSha256": "69a9fc1e2d629b1b8e950e9d02de2c7f8e063484ba83128a0b18be549e89ce54",
+    "deviceId": "38395f07-90c9-4ab4-a47e-a8881a3498fb",
+    "zoneSha256": "f5515df16cbaaf2966a931a120ca917d9c1e378ddb76900aac05983bf773cd13"
+  },
+  "detectorSha256": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36",
+  "storeId": 1,
+  "references": [
+    {
+      "size": "litro",
+      "image": "2c8cd249a45ae985f712fad0860e7fbd10e2d175139a333e86f3f256d84a0ebe",
+      "crop": "e16ce2b97ef2fff6cefbc6d71e7b35e4baa2fe1627999d1568731c8cf667bad2"
+    },
+    {
+      "size": "pint",
+      "image": "2c8cd249a45ae985f712fad0860e7fbd10e2d175139a333e86f3f256d84a0ebe",
+      "crop": "163152de71b78704819cbd5c5e2b7576f02ef7092fb302c109fb9a505e773d47"
+    },
+    {
+      "size": "mediano",
+      "image": "2c8cd249a45ae985f712fad0860e7fbd10e2d175139a333e86f3f256d84a0ebe",
+      "crop": "c81a158ed7dd1fae3305f49f65d75f18a690107b05ca99e8a8a40d0657034cf1"
+    },
+    {
+      "size": "chico",
+      "image": "2c8cd249a45ae985f712fad0860e7fbd10e2d175139a333e86f3f256d84a0ebe",
+      "crop": "285931bf30432cc1fc23b3cadad16c52f27d15d4ae6cbcd1e892c18cf8c7eba6"
+    },
+    {
+      "size": "chico",
+      "image": "3e12d6a7d6e483fa0909772c9f2a980d0b5222280a680c1a2b66a2434fe8f4a0",
+      "crop": "eb9ddac872b2f56fdba7d22f62b42b89ce40a5a6ad68242c1c8fdba590ed73ab"
+    },
+    {
+      "size": "litro",
+      "image": "2cc808131472bca8eb0c71c5ac2911f69a3ebe01149cda413c3645a057a90a2c",
+      "crop": "6cecad38d66800deb5f3a1b43414f696a18058387fa4b516f20e52e67982073b"
+    },
+    {
+      "size": "mediano",
+      "image": "cf180f0272da6533ed19bae86668375e14b968ca8798b1045c0d66c493417915",
+      "crop": "4151c169344643a2f9789111f5c0ce2f59c902057357f8951faa870205179970"
+    },
+    {
+      "size": "pint",
+      "image": "df3d9e0e0098b6181960f8749b15056bbe1879b0bba786df1c2b3d977d4f0614",
+      "crop": "f3d85857dc49541c0799a9a8b8c740f0292f5b188b830434289905e3282d764e"
+    }
+  ]
+}

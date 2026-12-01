@@ -1,3 +1,4 @@
+import counterSizeCalibration from "./counterSizeCalibration.json";
 import {NATIVE_EVIDENCE_PROTOCOL,NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,NATIVE_LOCAL_PROOF_MODEL,nativeEvidenceIdentity,nativeEvidenceUpload,requireEvidenceObservation,validateNativeEvidence,localEvidenceSource,nativeEvidenceReceipt,isNativeLocalEvidenceSource,buildNativeAutomaticValidationProof} from "./nativeLocalEvidence";
 import { LOCAL_LEDGER_PROTOCOL, localLedgerInputSchema, parseLocalLedger } from "./localCupLedger";
 import { PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
@@ -931,6 +932,8 @@ export const appRouter = router({
     localLedgerCapabilities: publicProcedure.query(() => ({
       protocol: LOCAL_LEDGER_PROTOCOL, externalAiRequired: false, browserRequired: false,
       sizeClassificationProtocol: "ojala_reference_sizes_v1", sizeAssignmentsRequireLocalCalibration: true,
+      counterSizeCalibrationSha256: counterSizeCalibration.modelSha256,
+      counterSizeClassificationProtocol: "ojala_counter_references_v1",
       provisionalSizeClassificationProtocol: "ojala_body_templates_v1", provisionalSizeAssignmentsExplicit: true,
       ownerSizeReviewProtocol: "ojala_owner_size_review_v1", ownerReviewDoesNotCertifyDelivery: true,
       scopedByCredential: true, uniquePhysicalDeliveryCountCreated: false,

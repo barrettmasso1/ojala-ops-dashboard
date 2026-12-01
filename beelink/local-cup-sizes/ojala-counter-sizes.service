@@ -1,0 +1,20 @@
+[Unit]
+Description=OJALA verified camera size estimates
+After=network-online.target ojala-emergency-collector.service
+PartOf=ojala-emergency.target
+
+[Service]
+Type=simple
+Environment=OMP_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=PYTHONPATH=/tmp/externo/home-ojala/ojala-active-evidence-20261017/recovery-debug-20261102/agent/ledger-code
+Environment=YOLO_CONFIG_DIR=/home/ojala/.local/share/ojala-camera-check
+ExecStart=/tmp/externo/home-ojala/frigate/training/.venv/bin/python -B /home/ojala/.local/share/ojala-counter-sizes/counter_jobs.py --start-date 2026-11-30 --sync-config /tmp/externo/home-ojala/ojala-active-evidence-20261017/recovery-debug-20261102/agent/ledger-config.private.json --ledger /tmp/externo/home-ojala/ojala-active-evidence-20261017/recovery-debug-20261102/agent/ledger-state/ledger.sqlite3 --model /home/ojala/.local/share/ojala-counter-sizes/native-counter-calibration.json --weights /tmp/externo/home-ojala/frigate/training/yolov8n.pt --cache /home/ojala/.local/state/ojala-counter-sizes
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+Nice=12
+
+[Install]
+WantedBy=ojala-emergency.target
