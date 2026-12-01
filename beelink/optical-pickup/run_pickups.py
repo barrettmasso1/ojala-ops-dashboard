@@ -7,8 +7,9 @@ from contextlib import closing
 from datetime import datetime,timezone
 from zoneinfo import ZoneInfo
 import argparse,fcntl,hashlib,json,os,signal,sqlite3,subprocess,sys,time
-from pickup_core import PROTOCOL,canonical,digest,identify,assess,summarize,validate_policy,require,epoch
+from pickup_core import PROTOCOL,canonical,digest,identify,assess,summarize,require,epoch
 from pickup_sync import Sync
+from pickup_policies import PickupPolicies
 from video_reader import coherent_prefix
 
 
@@ -67,10 +68,14 @@ class Jobs:
      if excluded:self.db.execute("UPDATE jobs SET status='excluded',reason='source_excluded' WHERE id=?",(jid,))
      continue
     self.db.execute('INSERT INTO jobs(id,day,source_id,observation,status,reason) VALUES(?,?,?,?,?,?)',(jid,o['businessDate'],o['sourceEventId'],canonical(o),'excluded' if excluded else 'queued','source_excluded' if excluded else None))
- def process_one(self,c,policy,now):
+ def process_one(self,c,policy,now,policies=None):
   row=self.db.execute("SELECT * FROM jobs WHERE status='queued' AND (last_attempt IS NULL OR last_attempt<?) ORDER BY day DESC,source_id DESC LIMIT 1",(now-30,)).fetchone()
   if not row:return None
+  if policies is not None:policy=policies.on(row['day'])
   o=json.loads(row['observation']);proof=o['sameFrameEvidence'];at=epoch(proof['capturedAt'])
+  if row['id']!=identify(o,policy):
+   with self.db:self.db.execute("UPDATE jobs SET status='superseded',reason='recalibrated_before_analysis' WHERE id=? AND record IS NULL",(row['id'],))
+   return {'id':row['id'],'status':'superseded','businessDate':row['day']}
   if now<at+30:return {'status':'waiting_recording_settle'}
   with self.db:self.db.execute('UPDATE jobs SET attempts=attempts+1,last_attempt=? WHERE id=?',(now,row['id']))
   try:
@@ -106,16 +111,19 @@ def main():
   def capabilities(self):return self._request('GET','frigate.counterPickupCapabilities')
   def send(self,envelope):return self._request('POST','frigate.submitCounterPickups',{'apiKey':self._key(),**envelope})
   def receipt(self,device,day):return self._request('POST','frigate.counterPickupReceipt',{'apiKey':self._key(),'deviceId':device,'businessDate':day}).get('receipt')
- verify_external(base,root,writable=True,required_bytes=64*1024*1024);root.mkdir(mode=0o700,parents=True,exist_ok=True);policy=validate_policy(json.loads(Path(c['policyFile']).read_text()))
+ verify_external(base,root,writable=True,required_bytes=64*1024*1024);root.mkdir(mode=0o700,parents=True,exist_ok=True);policies=PickupPolicies(c)
  stop=[False];signal.signal(signal.SIGTERM,lambda *_:stop.__setitem__(0,True));signal.signal(signal.SIGINT,lambda *_:stop.__setitem__(0,True))
  with (root/'worker.lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);jobs=Jobs(root/'jobs.sqlite3');sync=Sync(root/'sync.sqlite3',c,Http(c['apiOrigin'],c['machineCredentialFile'],c['storeId']))
   try:
    while not stop[0]:
     verify_external(base,root,writable=True,required_bytes=64*1024*1024)
-    rows=observations(Path(c['ledgerRoot'])/'ledger.sqlite3',c['startDate']);receipts=photo_receipts(Path(c['photoDatabase']));jobs.discover(rows,receipts,policy)
-    now=time.time();pause=thermal_state(base/'config/ojala_operational_status.json',now);result=None if pause else jobs.process_one(c,policy,now)
-    day=datetime.fromtimestamp(now,ZoneInfo(c['timezone'])).date().isoformat();document=jobs.document(day,policy);atomic(root/(day+'.json'),document)
+    rows=observations(Path(c['ledgerRoot'])/'ledger.sqlite3',c['startDate']);receipts=photo_receipts(Path(c['photoDatabase']))
+    by_day={}
+    for observation in rows:by_day.setdefault(observation['businessDate'],[]).append(observation)
+    for observed_day,group in by_day.items():jobs.discover(group,receipts,policies.on(observed_day))
+    now=time.time();pause=thermal_state(base/'config/ojala_operational_status.json',now);result=None if pause else jobs.process_one(c,policies.default,now,policies)
+    day=datetime.fromtimestamp(now,ZoneInfo(c['timezone'])).date().isoformat();policy=policies.on(day);document=jobs.document(day,policy);atomic(root/(day+'.json'),document)
     local=summarize(document['records'],[o for o in rows if o['businessDate']==day],policy)
     transport={'status':'authorization_hold','networkAttempted':False} if (root/'authorization-hold.json').exists() else sync.cycle(document)
     if transport.get('reason') in ('http_401','http_403'):atomic(root/'authorization-hold.json',{'reason':transport['reason'],'createdAt':datetime.now(timezone.utc).isoformat()})

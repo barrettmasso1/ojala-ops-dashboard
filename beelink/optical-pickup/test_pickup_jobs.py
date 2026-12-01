@@ -5,6 +5,7 @@ from datetime import datetime,timezone
 from test_pickup_core import fixture,P,T
 from pickup_core import identify,canonical
 from run_pickups import Jobs,thermal_state,observations,photo_receipts
+from pickup_policies import PickupPolicies
 class JobTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name);self.jobs=Jobs(self.root/'jobs.sqlite3');self.record,self.o=fixture();self.receipt={'imageSha256':self.o['sameFrameEvidence']['imageSha256'],'sourceEventId':self.o['sourceEventId'],'analysisStatus':'approved_by_ai'}
@@ -14,6 +15,17 @@ class JobTests(unittest.TestCase):
   self.discover();self.discover();self.assertEqual(self.jobs.db.execute('SELECT count(*) FROM jobs').fetchone()[0],1)
  def test_no_photo_receipt_does_not_queue(self):
   self.jobs.discover([self.o],{},P);self.assertEqual(self.jobs.db.execute('SELECT count(*) FROM jobs').fetchone()[0],0)
+ def test_day_rotation_keeps_historical_policy_and_supersedes_unrecorded_old_jobs(self):
+  old=self.root/'previous.json';old.write_text(canonical(P))
+  current=dict(P,sourceZoneSha256='f'*64);new=self.root/'current.json';new.write_text(canonical(current))
+  day=self.o['businessDate'];policies=PickupPolicies({'policyFile':str(old),'pickupPoliciesFrom':{day:str(new)}})
+  self.assertEqual(policies.on('2000-01-01'),P)
+  self.assertEqual(policies.on(day),current)
+  self.assertEqual(policies.on('2099-01-01'),current)
+  self.discover()
+  self.assertEqual(self.jobs.process_one({},P,T+10,policies)['status'],'superseded')
+  self.jobs.discover([self.o],{self.o['observationId']:self.receipt},policies.on(day))
+  self.assertEqual(self.jobs.process_one({},P,T+10,policies)['status'],'waiting_recording_settle')
  def test_wrong_photo_binding_rejected(self):
   self.receipt['imageSha256']='0'*64
   with self.assertRaises(ValueError):self.discover()

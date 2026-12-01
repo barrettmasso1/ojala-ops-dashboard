@@ -528,7 +528,9 @@ function compareRevision(previous: StoredCounterPickups, next: CounterPickupReco
     return "already_persisted" as const;
   }
   const old = documentSchema.parse(JSON.parse(previous.documentJson));
-  if (old.policySha256 !== next.document.policySha256 || old.deviceId !== next.document.deviceId || old.businessDate !== next.document.businessDate) throw new Error("counter_pickup_policy_or_scope_changed");
+  const changedScope = old.deviceId !== next.document.deviceId || old.cameraName !== next.document.cameraName || old.businessDate !== next.document.businessDate;
+  const changedRecordedPolicy = old.records.length > 0 && old.policySha256 !== next.document.policySha256;
+  if (changedScope || changedRecordedPolicy) throw new Error("counter_pickup_policy_or_scope_changed");
   const byEvent = new Map(next.document.records.map(record => [record.eventId, record]));
   for (const oldRecord of old.records) {
     const current = byEvent.get(oldRecord.eventId);
