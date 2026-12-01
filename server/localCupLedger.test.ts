@@ -1,3 +1,4 @@
+import counterCalibration from "./counterSizeCalibration.json";
 import { describe,it,expect } from "vitest";
 import { hashText,parseLocalLedger,ledgerStorageKey,storedLedger,compareRevision,localLedgerReceipt,summarizeLocalLedger,possibleLocalRepeats,LOCAL_LEDGER_PROTOCOL } from "./localCupLedger";
 import { saveLocalLedger,readLocalLedger,LedgerConflict,type LocalLedgerBlobStore } from "./localCupLedgerStorage";
@@ -23,6 +24,44 @@ class MemoryStore implements LocalLedgerBlobStore {
   if(this.race)throw new LedgerConflict("conflict_after_identical_write");
  }
 }
+
+describe("counter reference estimates", () => {
+  function counterObservation() {
+    const row = withProof();
+    const binding = counterCalibration.binding;
+    const reference = counterCalibration.references[0];
+    row.deviceId=binding.deviceId;
+    row.observationId=hashText(row.deviceId+"/handoff/"+row.sourceEventId);
+    row.detectorModelSha256=binding.detectorModelSha256;
+    row.sameFrameEvidence.sourceZoneSha256=binding.zoneSha256;
+    const assessment={size:reference.size,status:"classified",basis:"local_reference_estimate",reason:"matched_owner_labeled_local_references",
+      classifierVersion:"ojala_counter_references_v1",modelSha256:counterCalibration.modelSha256,imageSha256:row.sameFrameEvidence.imageSha256,
+      referenceImageSha256:reference.image,referenceCropSha256:reference.crop,detectorSha256:counterCalibration.detectorSha256,
+      zoneSha256:binding.zoneSha256,matchedBox:row.sameFrameEvidence.targetBox,localizationScore:.7,targetIoU:1,distance:.09,margin:.08,
+      provisional:true,generalizationValidated:false,externalAiUsed:false,notACertifiedVolume:true};
+    return {...row,size:reference.size,sizeBasis:"local_reference_estimate",sizeAssessment:assessment};
+  }
+  function parseCounter(o: ReturnType<typeof counterObservation>) {
+    const e = envelope([o]); const doc=JSON.parse(e.documentJson); doc.deviceId=o.deviceId;
+    e.documentJson=JSON.stringify(doc); e.documentSha256=hashText(e.documentJson); return parse(e);
+  }
+  it("shows an accepted estimate in the size breakdown for the original event", () => {
+    const row=counterObservation(); const view=summarizeLocalLedger(parseCounter(row),new Date().toISOString());
+    expect(view.records[0]).toMatchObject({sourceEventId:row.sourceEventId,size:row.size,sizeProvisional:true});
+    expect(view.provisionalSizeTargets).toBe(1);
+  });
+  it("rejects a different reference crop or a box on another object", () => {
+    const wrongRef=counterObservation();wrongRef.sizeAssessment.referenceCropSha256="0".repeat(64);
+    expect(()=>parseCounter(wrongRef)).toThrow("counter_calibration_scope");
+    const wrongBox=counterObservation();wrongBox.sizeAssessment.matchedBox=[.1,.1,.02,.02];
+    expect(()=>parseCounter(wrongBox)).toThrow("counter_calibration_scope");
+  });
+  it("rejects a calibration frame used as its own prediction", () => {
+    const row=counterObservation();
+    row.sameFrameEvidence.imageSha256=row.sizeAssessment.imageSha256=row.sizeAssessment.referenceImageSha256;
+    expect(()=>parseCounter(row)).toThrow("counter_calibration_scope");
+  });
+});
 
 describe("native local cup ledger validation",()=>{
  it("accepts a source detection without pretending it is a delivery",()=>{const p=parse();expect(p.observations).toHaveLength(1);expect(p.observations[0].physicalDeliveryConfirmed).toBe(false);});

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import counterCalibration from "./counterSizeCalibration.json";
 import { getBusinessDate } from "../shared/businessDate";
 
 export const LOCAL_LEDGER_PROTOCOL = "ojala_local_cup_ledger_v1";
@@ -46,7 +47,18 @@ const provisionalSizeAssessmentSchema = z.object({
   if(v.validationLevel==="near_reference_only"&&v.distance>.12)ctx.addIssue({code:z.ZodIssueCode.custom,message:"near_reference_radius"});
   if(v.validationLevel==="calibration_examples_only"&&v.referenceScenes<3)ctx.addIssue({code:z.ZodIssueCode.custom,message:"insufficient_calibration_scenes"});
 });
-const localSizeAssessmentSchema=z.union([validatedSizeAssessmentSchema,provisionalSizeAssessmentSchema]);
+export const COUNTER_SIZE_PROTOCOL = "ojala_counter_references_v1";
+const counterSizeAssessmentSchema = z.object({
+  size: z.enum(["chico","mediano","pint","litro"]), status: z.literal("classified"),
+  basis: z.literal("local_reference_estimate"), reason: z.literal("matched_owner_labeled_local_references"),
+  classifierVersion: z.literal(COUNTER_SIZE_PROTOCOL), modelSha256: sha, imageSha256: sha,
+  referenceImageSha256: sha, referenceCropSha256: sha, detectorSha256: sha, zoneSha256: sha,
+  matchedBox: box, localizationScore: z.number().min(.20).max(1), targetIoU: z.number().min(.33).max(1),
+  distance: z.number().min(0).max(.15), margin: z.number().min(.032).max(1),
+  provisional: z.literal(true), generalizationValidated: z.literal(false),
+  externalAiUsed: z.literal(false), notACertifiedVolume: z.literal(true),
+}).strict();
+const localSizeAssessmentSchema=z.union([validatedSizeAssessmentSchema,provisionalSizeAssessmentSchema,counterSizeAssessmentSchema]);
 const ownerSizeReviewSchema = z.object({
   protocol:z.literal("ojala_owner_size_review_v1"),annotationSha256:sha,manifestSha256:sha,sampleId:sha,
   sourceEventId:eventId,imageSha256:sha,label:z.enum(["chico","mediano","pint","litro","not_cup"]),
@@ -103,6 +115,15 @@ export function parseLocalLedger(input:z.infer<typeof localLedgerInputSchema>, t
           || o.sizeBasis!=="local_reference_estimate" || o.sizeAssessment.size!==o.size
           || o.sizeAssessment.imageSha256!==o.sameFrameEvidence.imageSha256)throw Error("size_calibration_provenance_required");
     } else if(o.sizeAssessment || o.sizeBasis!=="local_model_has_no_size_classes")throw Error("unknown_size_provenance_conflict");
+    if(o.sizeAssessment?.classifierVersion===COUNTER_SIZE_PROTOCOL) {
+      const a=o.sizeAssessment, proof=o.sameFrameEvidence, binding=counterCalibration.binding;
+      const reference=counterCalibration.references.some(r=>r.size===a.size && r.image===a.referenceImageSha256 && r.crop===a.referenceCropSha256);
+      if (!proof || !reference || a.imageSha256===a.referenceImageSha256
+          || a.modelSha256!==counterCalibration.modelSha256 || a.detectorSha256!==counterCalibration.detectorSha256
+          || binding.deviceId!==o.deviceId || binding.cameraName!==o.cameraName || binding.detectorModelSha256!==o.detectorModelSha256
+          || a.zoneSha256!==binding.zoneSha256 || proof.sourceZoneSha256!==binding.zoneSha256
+          || Math.abs(iou(a.matchedBox,proof.targetBox)-a.targetIoU)>1e-6) throw Error("counter_calibration_scope");
+    }
     if(o.sameFrameEvidence){
       const at=Date.parse(o.sameFrameEvidence.capturedAt), start=Date.parse(o.startedAt);
       if(getBusinessDate(new Date(at),timeZone)!==doc.businessDate || at<start-2000 || at>start+600000 || (o.endedAt && at>Date.parse(o.endedAt)+2000))throw Error("local_evidence_time");
@@ -156,9 +177,11 @@ export function localLedgerReceipt(s:StoredLocalLedger,p:ParsedLocalLedger) {
     receivedAt:s.receivedAt,observationsPersisted:p.observations.length,externalAiInvoked:false,
     physicalDeliveryCountCreated:false,countsAreSales:false};
 }
+const iou=(a:number[],b:number[])=>{const area=Math.max(0,Math.min(a[0]+a[2],b[0]+b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[1]+a[3],b[1]+b[3])-Math.max(a[1],b[1]));return area?area/(a[2]*a[3]+b[2]*b[3]-area):0;};
+
 export function possibleLocalRepeats(rows:LocalObservation[]) {
   const links:Record<string,string[]>={};const ordered=[...rows].sort((a,b)=>Date.parse(a.startedAt)-Date.parse(b.startedAt)||a.observationId.localeCompare(b.observationId));
-  const iou=(a:number[],b:number[])=>{const area=Math.max(0,Math.min(a[0]+a[2],b[0]+b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[1]+a[3],b[1]+b[3])-Math.max(a[1],b[1]));return area?area/(a[2]*a[3]+b[2]*b[3]-area):0;};
+
   for(let index=0;index<ordered.length;index++){
     const current=ordered[index];
     for(const earlier of ordered.slice(0,index)){
@@ -181,10 +204,10 @@ export function summarizeLocalLedger(p:ParsedLocalLedger,receivedAt:string) {
     rawLocallyVerifiedTargets:rawVerified.length,ownerExcludedTargets:ownerExcluded.length,
     ownerConfirmedSizeTargets:verified.filter(o=>o.ownerSizeReview&&o.size!=="unknown").length,
     automaticallyEstimatedSizeTargets:verified.filter(o=>o.sizeBasis==="local_reference_estimate"&&o.size!=="unknown").length,
-    provisionalSizeTargets:verified.filter(o=>o.sizeAssessment?.classifierVersion==="ojala_body_templates_v1").length,
+    provisionalSizeTargets:verified.filter(o=>o.sizeAssessment && "provisional" in o.sizeAssessment && o.sizeAssessment.provisional).length,
     uniquePhysicalDeliveries:null,externalAiRequired:false,manualOrSalesCountsUsed:false,
     records:rows.map(o=>({id:o.observationId,sourceEventId:o.sourceEventId,startedAt:o.startedAt,endedAt:o.endedAt,
-      verification:o.verification,score:o.detectorScore,size:o.size,sizeBasis:o.sizeBasis,sizeModelSha256:o.sizeAssessment?.modelSha256??null,sizeProvisional:o.sizeAssessment?.classifierVersion==="ojala_body_templates_v1",sizeValidationLevel:o.sizeAssessment?.classifierVersion==="ojala_body_templates_v1"?o.sizeAssessment.validationLevel:null,enteredHandoffZone:o.enteredHandoffZone,
+      verification:o.verification,score:o.detectorScore,size:o.size,sizeBasis:o.sizeBasis,sizeModelSha256:o.sizeAssessment?.modelSha256??null,sizeProvisional:Boolean(o.sizeAssessment && "provisional" in o.sizeAssessment && o.sizeAssessment.provisional),sizeValidationLevel:o.sizeAssessment?.classifierVersion==="ojala_body_templates_v1"?o.sizeAssessment.validationLevel:null,enteredHandoffZone:o.enteredHandoffZone,
       ownerExcluded:o.ownerSizeReview?.label==="not_cup",ownerConfirmedSize:Boolean(o.ownerSizeReview&&o.ownerSizeReview.label!=="not_cup"),
       possibleRepeatOf:repeats[o.observationId]??[],imageSha256:o.sameFrameEvidence?.imageSha256??null}))};
 }
