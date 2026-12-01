@@ -1,3 +1,4 @@
+import React from "react";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { trpc } from "@/lib/trpc";
 
