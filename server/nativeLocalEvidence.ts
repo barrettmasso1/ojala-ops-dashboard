@@ -5,6 +5,7 @@ import {parseHandoffCaptureMetadata} from "./handoffVisualPayload";
 import {isHandoffCaptureZoneCoherent,parseStoredHandoffZoneGeometry} from "./handoffZoneGeometry";
 import {validateVerifiedZoneNormalization} from "./handoffZoneNormalization";
 import type {PersistedHandoffRow} from "./handoffDurableReceipt";
+import {nativeEvidenceZoneBlocker} from "./nativeEvidenceBlocker";
 
 export const NATIVE_EVIDENCE_PROTOCOL="ojala_local_cup_evidence_v1";
 export const NATIVE_EVIDENCE_RECEIPT="ojala_local_cup_evidence_receipt_v1";
@@ -115,5 +116,5 @@ export function nativeEvidenceReceipt(row:(PersistedHandoffRow&{analysisAttempts
  if(row.analysisStatus==="approved_by_ai"&&!auto)throw Error("native_evidence_proof_required");
  const reviewedAt=row.reviewedAt??null;const reviewedByUserId=row.reviewedByUserId??null;
  if((reviewedAt===null)!==(reviewedByUserId===null))throw Error("native_evidence_review_binding_mismatch");
- return {protocol:NATIVE_EVIDENCE_RECEIPT,persisted:true as const,storeId,deviceId:o.deviceId,businessDate:o.businessDate,cameraName:o.cameraName,observationId:o.observationId,sourceEventId:o.sourceEventId,imageSha256:proof.imageSha256,capturedAt:proof.capturedAt,eventId:row.id,receivedAt:row.receivedAt.toISOString(),evidenceOrigin:"verified_snapshot" as const,externalAiInvoked:false as const,physicalDeliveryCountCreated:false as const,countsAreSales:false,analysisStatus:row.analysisStatus,automaticValidation:auto?publicAutomaticValidation(auto):null,unreviewed:reviewedAt===null,reviewedAt:reviewedAt?.toISOString()??null,reviewedByUserId};
+ return {protocol:NATIVE_EVIDENCE_RECEIPT,persisted:true as const,storeId,deviceId:o.deviceId,businessDate:o.businessDate,cameraName:o.cameraName,observationId:o.observationId,sourceEventId:o.sourceEventId,imageSha256:proof.imageSha256,capturedAt:proof.capturedAt,eventId:row.id,receivedAt:row.receivedAt.toISOString(),evidenceOrigin:"verified_snapshot" as const,externalAiInvoked:false as const,physicalDeliveryCountCreated:false as const,countsAreSales:false,analysisStatus:row.analysisStatus,automaticValidation:auto?publicAutomaticValidation(auto):null,validationBlocker:auto?null:nativeEvidenceZoneBlocker(row),unreviewed:reviewedAt===null,reviewedAt:reviewedAt?.toISOString()??null,reviewedByUserId};
 }

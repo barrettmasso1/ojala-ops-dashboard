@@ -2123,6 +2123,75 @@ describe("native local photo API without browser or cloud analysis",()=>{
  });
  it("publishes explicit capability without credentials",async()=>expect(await appRouter.createCaller(createContext(null)).frigate.localEvidenceCapabilities()).toMatchObject({externalAiRequired:false,browserRequired:false,scopedByCredential:true,credentialScoped:true,requiresPersistedLocalObservation:true,automaticValidationProtocol:"ojala_local_automatic_validation_v1",analysisModel:"ojala_local_cv_proof_v1",finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,persistedReadbackRequired:true,createsPhysicalCounts:false}));
  it("stores and confirms original photo without calling cloud vision",async()=>{const f=sample();const r=await appRouter.createCaller(createContext(null)).frigate.submitLocalCupEvidence(f.input);expect(r.receipt).toMatchObject({persisted:true,storeId:1,externalAiInvoked:false,physicalDeliveryCountCreated:false,automaticValidation:{protocol:"ojala_local_automatic_validation_v1",status:"verified",requiredHumanAction:false,observationId:f.observation.observationId,imageSha256:f.observation.sameFrameEvidence.imageSha256,externalAiInvoked:false,method:"persisted_local_cv_proof",analysisModel:"ojala_local_cv_proof_v1"}});expect(dbMocks.finalizeLocalCupEvidence).toHaveBeenCalledWith(expect.objectContaining({sourceDetail:`native_local_cv_only_v1:${f.observation.observationId}`,imageSha256:f.observation.sameFrameEvidence.imageSha256,proof:expect.objectContaining({protocol:"ojala_local_automatic_validation_v1",analysisStatus:"approved_by_ai",generativeAiUsed:false})}));expect(handoffVisualMocks.analyzeHandoffVisualImage).not.toHaveBeenCalled();expect(dbMocks.upsertFrigateCupCount).not.toHaveBeenCalled();expect(dbMocks.reserveHandoffVisualEvent).toHaveBeenCalledWith(expect.objectContaining({sourceDetail:`native_local_cv_only_v1:${f.observation.observationId}`}));});
+ it("acknowledges the stored photo while exposing a blocked zone instead of retrying upload",async()=>{
+  const f=sample();const wrongZone={...visualZone,polygonJson:JSON.stringify([{x:.2,y:.2},{x:.8,y:.2},{x:.8,y:.9}])};
+  const row={...f.row,zoneGeometryJson:wrongZone.polygonJson};
+  dbMocks.getActiveHandoffCameraZone.mockResolvedValueOnce(wrongZone);
+  dbMocks.reserveHandoffVisualEvent.mockResolvedValueOnce({event:{...row,imageKey:null},created:true});
+  dbMocks.attachHandoffVisualImage.mockResolvedValueOnce(row);
+  dbMocks.getHandoffVisualEventById.mockResolvedValueOnce(row);
+  dbMocks.queueHandoffVisualForZoneMismatch.mockResolvedValueOnce(row);
+  const r=await appRouter.createCaller(createContext(null)).frigate.submitLocalCupEvidence(f.input);
+  expect(r).toMatchObject({success:true,validationBlocked:true,disposition:"zone_metadata_mismatch",retryable:false,
+   receipt:{persisted:true,eventId:row.id,imageSha256:row.imageSha256,automaticValidation:null,
+    validationBlocker:{protocol:"ojala_local_validation_blocker_v1",status:"blocked",reason:"zone_metadata_mismatch",retryable:false}}});
+  expect(storageMocks.storagePut).toHaveBeenCalledTimes(1);
+  expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+  expect(handoffVisualMocks.analyzeHandoffVisualImage).not.toHaveBeenCalled();
+  expect(dbMocks.upsertFrigateCupCount).not.toHaveBeenCalled();
+ });
+ it("a replay of an already stored mismatched native photo does not upload it again",async()=>{
+  const f=sample();const row={...f.row,zoneGeometryJson:JSON.stringify([{x:.2,y:.2},{x:.8,y:.2},{x:.8,y:.9}])};
+  dbMocks.reserveHandoffVisualEvent.mockResolvedValueOnce({event:row,created:false});
+  dbMocks.getHandoffVisualEventById.mockResolvedValueOnce(row);
+  dbMocks.queueHandoffVisualForZoneMismatch.mockResolvedValueOnce(row);
+  const r=await appRouter.createCaller(createContext(null)).frigate.submitLocalCupEvidence(f.input);
+  expect(r.receipt).toMatchObject({persisted:true,eventId:row.id,automaticValidation:null,validationBlocker:{reason:"zone_metadata_mismatch"}});
+  expect(storageMocks.storagePut).not.toHaveBeenCalled();
+  expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+ });
+ it("missing zone configuration preserves a valid storage acknowledgement",async()=>{
+  const f=sample();const row={...f.row,zoneId:null,zoneGeometryVersion:null,zoneGeometryJson:null};
+  dbMocks.getActiveHandoffCameraZone.mockResolvedValueOnce(null);
+  dbMocks.reserveHandoffVisualEvent.mockResolvedValueOnce({event:{...row,imageKey:null},created:true});
+  dbMocks.attachHandoffVisualImage.mockResolvedValueOnce(row);
+  dbMocks.getHandoffVisualEventById.mockResolvedValueOnce(row);
+  dbMocks.queueHandoffVisualForZoneConfiguration.mockResolvedValueOnce(row);
+  const r=await appRouter.createCaller(createContext(null)).frigate.submitLocalCupEvidence(f.input);
+  expect(r).toMatchObject({success:true,validationBlocked:true,retryable:false,
+   receipt:{persisted:true,automaticValidation:null,validationBlocker:{reason:"awaiting_zone_configuration"}}});
+  expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+ });
+ it("finalize reports a deterministic zone blocker without approving or uploading",async()=>{
+  const f=sample();const row={...f.row,zoneGeometryJson:JSON.stringify([{x:.2,y:.2},{x:.8,y:.2},{x:.8,y:.9}])};
+  dbMocks.getHandoffVisualEventByCapture.mockResolvedValueOnce(row);
+  const r=await appRouter.createCaller(createContext(null)).frigate.finalizeLocalCupEvidence({
+   apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId});
+  expect(r).toMatchObject({success:false,validationBlocked:true,disposition:"zone_metadata_mismatch",retryable:false,
+   receipt:{persisted:true,eventId:row.id,automaticValidation:null}});
+  expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+  expect(storageMocks.storagePut).not.toHaveBeenCalled();
+ });
+ it("a read-only receipt explains blocked geometry without mutating evidence",async()=>{
+  const f=sample();const row={...f.row,zoneGeometryJson:JSON.stringify([{x:.2,y:.2},{x:.8,y:.2},{x:.8,y:.9}])};
+  dbMocks.getHandoffVisualEventByCapture.mockResolvedValueOnce(row);
+  const r=await appRouter.createCaller(createContext(null)).frigate.localCupEvidenceReceipt({
+   apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId});
+  expect(r.receipt).toMatchObject({persisted:true,validationBlocker:{reason:"zone_metadata_mismatch",retryable:false}});
+  expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+  expect(dbMocks.queueHandoffVisualForZoneMismatch).not.toHaveBeenCalled();
+  expect(storageMocks.storagePut).not.toHaveBeenCalled();
+ });
+ it("a manager decision stays terminal even when its old geometry differs",async()=>{
+  const f=sample();const reviewedAt=new Date("2026-07-19T02:00:00Z");
+  dbMocks.getHandoffVisualEventByCapture.mockResolvedValueOnce({...f.row,zoneGeometryJson:"[]",
+   analysisStatus:"discarded_by_manager",reviewedAt,reviewedByUserId:99});
+  const r=await appRouter.createCaller(createContext(null)).frigate.finalizeLocalCupEvidence({
+   apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId});
+  expect(r).toMatchObject({success:true,receipt:{analysisStatus:"discarded_by_manager",validationBlocker:null,
+   reviewedByUserId:99,automaticValidation:null}});
+  expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+ });
  it("finalizes an already uploaded native row from metadata only",async()=>{const f=sample();const r=await appRouter.createCaller(createContext(null)).frigate.finalizeLocalCupEvidence({apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId});expect(r.success).toBe(true);expect(r.receipt.automaticValidation).toMatchObject({status:"verified",requiredHumanAction:false});expect(storageMocks.storagePut).not.toHaveBeenCalled();expect(handoffVisualMocks.analyzeHandoffVisualImage).not.toHaveBeenCalled();});
  it("preserves an existing manager decision and does not finalize it",async()=>{const f=sample();const reviewedAt=new Date("2026-07-19T02:00:00.000Z");dbMocks.getHandoffVisualEventByCapture.mockResolvedValueOnce({...f.row,analysisStatus:"approved_by_manager",reviewedAt,reviewedByUserId:99,reviewNotes:"Manager decision preserved"});const r=await appRouter.createCaller(createContext(null)).frigate.finalizeLocalCupEvidence({apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId});expect(r.receipt).toMatchObject({analysisStatus:"approved_by_manager",unreviewed:false,reviewedAt:reviewedAt.toISOString(),reviewedByUserId:99,automaticValidation:null});expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();});
  it("rejects a forged proof or foreign native source before finalization",async()=>{const f=sample();await expect(appRouter.createCaller(createContext(null)).frigate.finalizeLocalCupEvidence({...f.input,analysisModel:"ojala_local_cv_proof_v1"} as any)).rejects.toMatchObject({code:"BAD_REQUEST"});dbMocks.getHandoffVisualEventByCapture.mockResolvedValueOnce({...f.row,sourceDetail:"native_local_cv_only_v1:other-observation"});await expect(appRouter.createCaller(createContext(null)).frigate.finalizeLocalCupEvidence({apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId})).rejects.toMatchObject({code:"CONFLICT"});expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();});

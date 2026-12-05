@@ -1099,7 +1099,7 @@ export const appRouter = router({
           throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Counter pickup receipt is not available" });
         }
       }),
-    localEvidenceCapabilities: publicProcedure.query(()=>({protocol:NATIVE_EVIDENCE_PROTOCOL,receiptProtocol:"ojala_local_cup_evidence_receipt_v1",automaticValidationProtocol:NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,analysisModel:NATIVE_LOCAL_PROOF_MODEL,finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,scopedByCredential:true,credentialScoped:true,browserRequired:false,externalAiRequired:false,requiresPersistedLocalObservation:true,persistedReadbackRequired:true,source:"verified_snapshot",createsPhysicalCounts:false})),
+    localEvidenceCapabilities: publicProcedure.query(()=>({protocol:NATIVE_EVIDENCE_PROTOCOL,receiptProtocol:"ojala_local_cup_evidence_receipt_v1",automaticValidationProtocol:NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,validationBlockerProtocol:"ojala_local_validation_blocker_v1",analysisModel:NATIVE_LOCAL_PROOF_MODEL,finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,scopedByCredential:true,credentialScoped:true,browserRequired:false,externalAiRequired:false,requiresPersistedLocalObservation:true,persistedReadbackRequired:true,source:"verified_snapshot",createsPhysicalCounts:false})),
     submitLocalCupEvidence: publicProcedure.input(nativeEvidenceUpload.extend({apiKey:z.string().min(1).max(2048)})).mutation(async({ctx,input})=>{
       const clientKey=credentialClientKey(ctx.req);enforceCredentialRateLimit("frigate",clientKey);
       const store=await resolveFrigateStore(input.apiKey);
@@ -1114,6 +1114,14 @@ export const appRouter = router({
       let row: Awaited<ReturnType<typeof getHandoffVisualEventById>> | null=await getHandoffVisualEventById({id:result.eventId,storeId:store.id});
       if(!row)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Native photo row is not available"});
       if(!row.imageKey)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Native photo not confirmed in storage"});
+      // Storage succeeded even when processHandoffVisualEvent withheld local
+      // validation for a zone mismatch. Reread the blocker from that same row;
+      // do not turn an uploaded image into a 500 or invite another upload.
+      const storedReceipt=nativeEvidenceReceipt(row,observation,store.id);
+      if(storedReceipt?.validationBlocker){
+        return {success:true,receipt:storedReceipt,validationBlocked:true,
+          disposition:storedReceipt.validationBlocker.reason,retryable:false};
+      }
       if (row?.analysisStatus === "pending_review") {
         try {
           const proof=buildNativeAutomaticValidationProof(observation,row,store.timezone);
@@ -1137,6 +1145,11 @@ export const appRouter = router({
       let row: Awaited<ReturnType<typeof getHandoffVisualEventByCapture>> | null=await getHandoffVisualEventByCapture({storeId:store.id,businessDate:observation.businessDate,cameraName:observation.cameraName,cupEventId:observation.sourceEventId});
       if(!row)throw new TRPCError({code:"CONFLICT",message:"Native photo row is not available"});
       try{
+        const storedReceipt=nativeEvidenceReceipt(row,observation,store.id);
+        if(storedReceipt?.validationBlocker){
+          return {success:false,receipt:storedReceipt,validationBlocked:true,
+            disposition:storedReceipt.validationBlocker.reason,retryable:false};
+        }
         if(row.analysisStatus==="pending_review"){
           const proof=buildNativeAutomaticValidationProof(observation,row,store.timezone);
           row=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof});
