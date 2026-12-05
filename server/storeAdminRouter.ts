@@ -3,6 +3,10 @@ import { z } from "zod";
 import { adminProcedure, router } from "./_core/trpc";
 import { ENV } from "./_core/env";
 import {
+  nativeHistoricalRebindPreviewInput, nativeHistoricalRebindCommitInput, requireNativeRebindAdministrator,
+} from "./nativeHistoricalZoneRebind";
+import { previewNativeHistoricalPhotoZoneRebind, commitNativeHistoricalPhotoZoneRebind } from "./nativeHistoricalZoneRebindDb";
+import {
   getStoreHandoffZone, getStoreProfile, listStoreCredentials, listStoreDrafts, provisionStoreDraft,
   rotateStoreCredential, updateStoreProfile,
   saveStoreHandoffZone,
@@ -47,6 +51,20 @@ function requirePlatformOwner(user: { openId: string; storeId: number }) {
 }
 
 export const storeAdminRouter = router({
+  previewNativeHistoricalPhotoZoneRebind: adminProcedure.input(nativeHistoricalRebindPreviewInput).mutation(async ({ ctx, input }) => {
+    try {
+      requireNativeRebindAdministrator(ctx.user);
+      if (!ctx.storeTimezone) throw Error("native_rebind_timezone_unavailable");
+      return await previewNativeHistoricalPhotoZoneRebind(ctx.user, input, ctx.storeTimezone);
+    } catch (error) { throw nativeRebindRouteError(error); }
+  }),
+  commitNativeHistoricalPhotoZoneRebind: adminProcedure.input(nativeHistoricalRebindCommitInput).mutation(async ({ ctx, input }) => {
+    try {
+      requireNativeRebindAdministrator(ctx.user);
+      if (!ctx.storeTimezone) throw Error("native_rebind_timezone_unavailable");
+      return await commitNativeHistoricalPhotoZoneRebind(ctx.user, input, ctx.storeTimezone);
+    } catch (error) { throw nativeRebindRouteError(error); }
+  }),
   profile: adminProcedure.query(({ ctx }) => getStoreProfile(ctx.user.storeId)),
   updateProfile: adminProcedure.input(commonProfile).mutation(({ ctx, input }) => updateStoreProfile(ctx.user.storeId, input)),
   credentials: adminProcedure.query(({ ctx }) => listStoreCredentials(ctx.user.storeId)),
@@ -67,3 +85,10 @@ export const storeAdminRouter = router({
     return provisionStoreDraft(input);
   }),
 });
+
+function nativeRebindRouteError(error: unknown) {
+  const message = error instanceof Error ? error.message : "";
+  if (message === "native_rebind_forbidden") return new TRPCError({ code: "FORBIDDEN", message: "Historical native repair is restricted to a Store1 administrator" });
+  if (message.startsWith("native_rebind_") && !/unavailable|readback/.test(message)) return new TRPCError({ code: "CONFLICT", message });
+  return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Historical native repair not confirmed; preview/read back before retrying" });
+}

@@ -1,5 +1,6 @@
 import { useAuth } from "@/_core/hooks/useAuth";
 import DashboardLayout from "@/components/DashboardLayout";
+import { NativeHistoricalRepairPanel } from "@/components/NativeHistoricalRepairPanel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { trpc } from "@/lib/trpc";
@@ -142,6 +143,7 @@ export default function StoreSettings() {
           </span>
         </div>
       </section>
+      {user.storeId === 1 && <NativeHistoricalRepairPanel />}
       {canProvision.data && <section className="space-y-5 rounded-2xl bg-white p-6 shadow-sm">
         <h2 className="text-xl font-semibold">Prepare a new store</h2>
         <p className="text-sm text-[#5c645e]">This creates an inactive draft. Its owner and credentials cannot sign in or ingest data. Cup sizes are planning information; forms and calculations still use Ojala's 4oz, 8oz, Pint and Liter fields.</p>

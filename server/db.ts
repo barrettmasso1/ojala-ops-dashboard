@@ -4,6 +4,7 @@ import { DEFERRED_SOURCE_PREFIX, MAX_DEFERRED_ANALYSIS_ATTEMPTS } from "./handof
 import { NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX, isNativeLocalEvidenceSource } from "./nativeLocalEvidence";
 import { NATIVE_LOCAL_PROOF_MODEL, nativeAutomaticValidationView, parseNativeAutomaticValidationProof, type NativeAutomaticValidationProof } from "./nativeLocalEvidence";
 import { and, count, desc, eq, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { nativeRebindRowFingerprint, readNativeHistoricalZoneAudit } from "./nativeHistoricalZoneAudit";
 import { createHash, randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
@@ -2869,6 +2870,7 @@ export async function finalizeLocalCupEvidence(input: {
   sourceDetail: string;
   imageSha256: string;
   proof: NativeAutomaticValidationProof;
+  expectedRow: typeof frigateHandoffVisualEvents.$inferSelect;
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -2878,42 +2880,41 @@ export async function finalizeLocalCupEvidence(input: {
   if (proof.sourceDetail !== input.sourceDetail || proof.imageSha256 !== input.imageSha256 || proof.analysisModel !== NATIVE_LOCAL_PROOF_MODEL) {
     throw new Error("native_evidence_proof_binding_mismatch");
   }
-  const proofJson = JSON.stringify(proof);
-  const result = await db.update(frigateHandoffVisualEvents).set({
-    analysisStatus: "approved_by_ai",
-    analysisModel: NATIVE_LOCAL_PROOF_MODEL,
-    analysisEvidenceJson: proofJson,
-    analysisAttempts: 1,
-    nextRetryAt: null,
-    analysisLeaseUntil: null,
-    analysisLeaseToken: null,
-    lastAnalysisError: null,
-  }).where(and(
-    eq(frigateHandoffVisualEvents.id, input.id),
-    eq(frigateHandoffVisualEvents.storeId, storeId),
-    eq(frigateHandoffVisualEvents.sourceDetail, input.sourceDetail),
-    eq(frigateHandoffVisualEvents.imageSha256, input.imageSha256),
-    eq(frigateHandoffVisualEvents.analysisStatus, "pending_review"),
-    eq(frigateHandoffVisualEvents.analysisAttempts, 0),
-    isNull(frigateHandoffVisualEvents.reviewedAt),
-    isNull(frigateHandoffVisualEvents.reviewedByUserId),
-    isNotNull(frigateHandoffVisualEvents.imageKey),
-  ));
-  const header = Array.isArray(result) ? result[0] : result;
-  const saved = await getHandoffVisualEventById({ id: input.id, storeId });
-  if (!saved) throw new Error("Handoff visual event was not found in this store");
-  const sameProof = saved.sourceDetail === input.sourceDetail
-    && saved.imageSha256 === input.imageSha256
-    && saved.analysisModel === NATIVE_LOCAL_PROOF_MODEL
-    && saved.analysisEvidenceJson === proofJson
-    && saved.analysisAttempts === 1;
-  if (Number((header as { affectedRows?: number } | undefined)?.affectedRows ?? 0) === 1 || sameProof) return saved;
-  // A manager may have made a terminal decision between the CAS and readback.
-  // Never overwrite it; the caller can still build the preserved receipt.
-  if (saved.sourceDetail === input.sourceDetail && saved.imageSha256 === input.imageSha256
-      && saved.analysisModel === NATIVE_LOCAL_PROOF_MODEL && saved.analysisEvidenceJson === proofJson
-      && saved.analysisAttempts === 1) return saved;
-  return null;
+  const expectedFingerprint = nativeRebindRowFingerprint(input.expectedRow);
+  return db.transaction(async tx => {
+    const where = and(eq(frigateHandoffVisualEvents.id, input.id), eq(frigateHandoffVisualEvents.storeId, storeId));
+    const [current] = await tx.select().from(frigateHandoffVisualEvents).where(where).limit(1).for("update");
+    if (!current) throw new Error("Handoff visual event was not found in this store");
+    if (current.sourceDetail !== input.sourceDetail || current.imageSha256 !== input.imageSha256) throw Error("native_evidence_identity_mismatch");
+    // Server-owned audit is reread and bound to the current immutable capture
+    // and exact snapshot. Strict proof schema accepts this one optional field,
+    // never arbitrary client metadata. Old proofs without audit remain valid.
+    const audit = readNativeHistoricalZoneAudit(current);
+    if (proof.historicalZoneRebindAudit && JSON.stringify(proof.historicalZoneRebindAudit) !== JSON.stringify(audit)) throw Error("native_evidence_audit_conflict");
+    const persistedProof = parseNativeAutomaticValidationProof({ ...proof, ...(audit ? { historicalZoneRebindAudit: audit } : {}) });
+    const proofJson = JSON.stringify(persistedProof);
+    if (current.analysisAttempts === 1 && current.analysisModel === NATIVE_LOCAL_PROOF_MODEL && current.analysisEvidenceJson === proofJson) return current;
+    if (current.analysisStatus !== "pending_review" || current.analysisAttempts !== 0 || current.reviewedAt !== null || current.reviewedByUserId !== null) return null;
+    if ((current.analysisLeaseToken !== null && current.analysisLeaseToken !== "") || (current.analysisLeaseUntil && current.analysisLeaseUntil > new Date())) return null;
+    // Includes original capture/image identity, snapshot, audit, descriptions,
+    // both review markers, all analysis/retry/lease state and timestamps. A
+    // rebind/review/attach change after proof construction rejects finalization.
+    if (nativeRebindRowFingerprint(current) !== expectedFingerprint) return null;
+    if (!current.imageKey || current.imageKey !== proof.imageKey || current.businessDate !== proof.businessDate
+        || current.cupEventId !== proof.sourceEventId || current.storeId !== input.expectedRow.storeId
+        || current.id !== input.expectedRow.id) throw Error("native_evidence_proof_binding_mismatch");
+    const [changed] = await tx.update(frigateHandoffVisualEvents).set({
+      analysisStatus: "approved_by_ai", analysisModel: NATIVE_LOCAL_PROOF_MODEL, analysisEvidenceJson: proofJson,
+      analysisAttempts: 1, nextRetryAt: null, analysisLeaseUntil: null, analysisLeaseToken: null, lastAnalysisError: null,
+    }).where(and(where, eq(frigateHandoffVisualEvents.analysisStatus, "pending_review"),
+      eq(frigateHandoffVisualEvents.analysisAttempts, 0), isNull(frigateHandoffVisualEvents.reviewedAt),
+      isNull(frigateHandoffVisualEvents.reviewedByUserId), isNotNull(frigateHandoffVisualEvents.imageKey)));
+    if (changed.affectedRows !== 1) throw Error("native_evidence_finalization_conflict");
+    const [saved] = await tx.select().from(frigateHandoffVisualEvents).where(where).limit(1);
+    if (!saved || saved.analysisEvidenceJson !== proofJson || saved.analysisAttempts !== 1 || saved.analysisModel !== NATIVE_LOCAL_PROOF_MODEL
+        || JSON.stringify(readNativeHistoricalZoneAudit(saved)) !== JSON.stringify(audit)) throw Error("native_evidence_finalization_readback_conflict");
+    return saved;
+  });
 }
 
 /** Binds an unconfigured pending event to a real zone exactly once. */

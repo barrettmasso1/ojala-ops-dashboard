@@ -6,6 +6,7 @@ import {isHandoffCaptureZoneCoherent,parseStoredHandoffZoneGeometry} from "./han
 import {validateVerifiedZoneNormalization} from "./handoffZoneNormalization";
 import type {PersistedHandoffRow} from "./handoffDurableReceipt";
 import {nativeEvidenceZoneBlocker} from "./nativeEvidenceBlocker";
+import {historicalZoneRebindAuditSchema,readNativeHistoricalZoneAudit} from "./nativeHistoricalZoneAudit";
 
 export const NATIVE_EVIDENCE_PROTOCOL="ojala_local_cup_evidence_v1";
 export const NATIVE_EVIDENCE_RECEIPT="ojala_local_cup_evidence_receipt_v1";
@@ -34,6 +35,7 @@ const nativeAutomaticValidationProofSchema=z.object({
  gateVersion:z.string().min(1).max(100),inferenceLocation:z.literal("local_beelink"),generativeAiUsed:z.literal(false),externalAiInvoked:z.literal(false),
  physicalDeliveryCountCreated:z.literal(false),countsAreSales:z.literal(false),evidenceOrigin:z.literal("verified_snapshot"),imageKey:z.string().min(1).max(512),
  sourceDetectorModelHash:z.string().max(100).nullable(),sourceDetectorType:z.string().max(50).nullable(),validatedAt:iso,
+ historicalZoneRebindAudit:historicalZoneRebindAuditSchema.optional(),
 }).strict();
 export type NativeAutomaticValidationProof=z.infer<typeof nativeAutomaticValidationProofSchema>;
 export function parseNativeAutomaticValidationProof(value:unknown){return nativeAutomaticValidationProofSchema.parse(value);}
@@ -82,8 +84,10 @@ function requireNativeRowIdentity(row:PersistedHandoffRow,o:LocalObservation,tim
 export function buildNativeAutomaticValidationProof(o:LocalObservation,row:PersistedHandoffRow,timeZone:string,validatedAt=new Date()):NativeAutomaticValidationProof{
  requireEvidenceObservation(o,{deviceId:o.deviceId,businessDate:o.businessDate,observationId:o.observationId},true);
  const identity=requireNativeRowIdentity(row,o,timeZone);const p=identity.proof;
+ const historicalZoneRebindAudit=readNativeHistoricalZoneAudit(row);
+ if(historicalZoneRebindAudit&&historicalZoneRebindAudit.deviceId!==o.deviceId)throw Error("native_rebind_audit_device_mismatch");
  const value={protocol:NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,status:"verified",method:"persisted_local_cv_proof",analysisStatus:"approved_by_ai",analysisModel:NATIVE_LOCAL_PROOF_MODEL,sourceDetail:localEvidenceSource(o),deviceId:o.deviceId,businessDate:o.businessDate,observationId:o.observationId,sourceEventId:o.sourceEventId,imageSha256:p.imageSha256,capturedAt:p.capturedAt,verification:o.verification,detectorModelSha256:o.detectorModelSha256,sourceMetadataSha256:p.originalSidecarSha256,sourceZoneSha256:p.sourceZoneSha256,originalSidecarSha256:p.originalSidecarSha256,targetBox:p.targetBox,detectorScore:o.detectorScore,cupScore:p.cupScore,personDetections:p.personDetections,gateVersion:p.gateVersion,inferenceLocation:p.inferenceLocation,generativeAiUsed:false,externalAiInvoked:false,physicalDeliveryCountCreated:false,countsAreSales:false,evidenceOrigin:"verified_snapshot",imageKey:row.imageKey!,sourceDetectorModelHash:o.sourceDetectorModelHash??null,sourceDetectorType:o.sourceDetectorType??null,validatedAt:validatedAt.toISOString()};
- return parseNativeAutomaticValidationProof(value);
+ return parseNativeAutomaticValidationProof({...value,...(historicalZoneRebindAudit?{historicalZoneRebindAudit}:{})});
 }
 
 function publicAutomaticValidation(proof:NativeAutomaticValidationProof){return {protocol:proof.protocol,status:proof.status,requiredHumanAction:false as const,observationId:proof.observationId,imageSha256:proof.imageSha256,externalAiInvoked:false as const,method:proof.method,analysisModel:proof.analysisModel,validatedAt:proof.validatedAt};}
@@ -116,5 +120,7 @@ export function nativeEvidenceReceipt(row:(PersistedHandoffRow&{analysisAttempts
  if(row.analysisStatus==="approved_by_ai"&&!auto)throw Error("native_evidence_proof_required");
  const reviewedAt=row.reviewedAt??null;const reviewedByUserId=row.reviewedByUserId??null;
  if((reviewedAt===null)!==(reviewedByUserId===null))throw Error("native_evidence_review_binding_mismatch");
- return {protocol:NATIVE_EVIDENCE_RECEIPT,persisted:true as const,storeId,deviceId:o.deviceId,businessDate:o.businessDate,cameraName:o.cameraName,observationId:o.observationId,sourceEventId:o.sourceEventId,imageSha256:proof.imageSha256,capturedAt:proof.capturedAt,eventId:row.id,receivedAt:row.receivedAt.toISOString(),evidenceOrigin:"verified_snapshot" as const,externalAiInvoked:false as const,physicalDeliveryCountCreated:false as const,countsAreSales:false,analysisStatus:row.analysisStatus,automaticValidation:auto?publicAutomaticValidation(auto):null,validationBlocker:auto?null:nativeEvidenceZoneBlocker(row),unreviewed:reviewedAt===null,reviewedAt:reviewedAt?.toISOString()??null,reviewedByUserId};
+ const historicalZoneRebindAudit=readNativeHistoricalZoneAudit(row);
+ if(historicalZoneRebindAudit&&historicalZoneRebindAudit.deviceId!==o.deviceId)throw Error("native_rebind_audit_device_mismatch");
+ return {protocol:NATIVE_EVIDENCE_RECEIPT,persisted:true as const,storeId,deviceId:o.deviceId,businessDate:o.businessDate,cameraName:o.cameraName,observationId:o.observationId,sourceEventId:o.sourceEventId,imageSha256:proof.imageSha256,capturedAt:proof.capturedAt,eventId:row.id,receivedAt:row.receivedAt.toISOString(),evidenceOrigin:"verified_snapshot" as const,externalAiInvoked:false as const,physicalDeliveryCountCreated:false as const,countsAreSales:false,analysisStatus:row.analysisStatus,automaticValidation:auto?publicAutomaticValidation(auto):null,validationBlocker:auto?null:nativeEvidenceZoneBlocker(row),unreviewed:reviewedAt===null,reviewedAt:reviewedAt?.toISOString()??null,reviewedByUserId,...(historicalZoneRebindAudit?{historicalZoneRebindAudit}:{})};
 }

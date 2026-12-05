@@ -1125,7 +1125,7 @@ export const appRouter = router({
       if (row?.analysisStatus === "pending_review") {
         try {
           const proof=buildNativeAutomaticValidationProof(observation,row,store.timezone);
-          row=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof});
+          row=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof,expectedRow:row});
           if (!row) throw new Error("automatic_validation_conflict");
         } catch {
           throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Native photo persisted but automatic local validation was not confirmed; read the receipt before retrying"});
@@ -1152,7 +1152,7 @@ export const appRouter = router({
         }
         if(row.analysisStatus==="pending_review"){
           const proof=buildNativeAutomaticValidationProof(observation,row,store.timezone);
-          row=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof});
+          row=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof,expectedRow:row});
           if(!row)throw new Error("automatic_validation_conflict");
         }
         const receipt=nativeEvidenceReceipt(row,observation,store.id);
