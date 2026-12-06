@@ -12,6 +12,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link, useLocation } from "wouter";
 import { READY_MADE_GELATO_FLAVORS } from "../../../shared/opsCatalog";
+import GelatoVolumeField from "@/components/GelatoVolumeField";
 import AdminRetroactiveClosingPanel from "@/components/AdminRetroactiveClosingPanel";
 
 type YesNo = "Yes" | "No";
@@ -2222,6 +2223,7 @@ export default function EmployeePortal(props: any) {
                   </div>
                 </SectionCard>
 
+                <GelatoVolumeField key={currentBusinessDate} businessDate={currentBusinessDate} shiftType="opening" language={language} />
                 {renderGelatoSection("opening", true)}
 
                 <SectionCard
@@ -2379,6 +2381,7 @@ export default function EmployeePortal(props: any) {
                   </div>
                 </SectionCard>
 
+                <GelatoVolumeField key={currentBusinessDate} businessDate={currentBusinessDate} shiftType="closing" language={language} />
                 {renderGelatoSection("closing")}
 
                 <SectionCard

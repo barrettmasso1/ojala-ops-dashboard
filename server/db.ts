@@ -29,6 +29,7 @@ import {
   InsertUser,
   inventoryItems,
   openingChecklists,
+  gelatoVolumeReadings,
   readyMadeGelatoWeights,
   recipeIngredients,
   frigateCupCounts,
@@ -1778,6 +1779,38 @@ export async function updateInventoryCount(input: {
 
   const updated = await db.select().from(inventoryItems).where(and(eq(inventoryItems.id, input.id), eq(inventoryItems.storeId, input.storeId))).limit(1);
   return updated[0];
+}
+
+export async function getGelatoVolumeReadings(storeId: number, businessDate: string) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const rows = await db
+    .select({ shiftType: gelatoVolumeReadings.shiftType, liters: gelatoVolumeReadings.liters })
+    .from(gelatoVolumeReadings)
+    .where(and(
+      eq(gelatoVolumeReadings.storeId, requireStoreId(storeId)),
+      eq(gelatoVolumeReadings.businessDate, businessDate),
+    ));
+  return {
+    opening: rows.find(row => row.shiftType === "opening")?.liters ?? null,
+    closing: rows.find(row => row.shiftType === "closing")?.liters ?? null,
+  };
+}
+
+export async function saveGelatoVolumeReading(input: typeof gelatoVolumeReadings.$inferInsert) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.insert(gelatoVolumeReadings).values({
+    storeId: requireStoreId(input.storeId),
+    businessDate: input.businessDate,
+    shiftType: input.shiftType,
+    liters: input.liters,
+    submittedByUserId: input.submittedByUserId,
+  }).onDuplicateKeyUpdate({
+    set: { liters: input.liters, submittedByUserId: input.submittedByUserId },
+  });
 }
 
 export async function listReadyMadeGelatoWeights(businessDate?: string, storeId = 1) {
