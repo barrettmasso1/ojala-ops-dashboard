@@ -2,6 +2,7 @@ import { glassDayView, glassRecordSchema, saveGlassObservation } from "./glassOb
 import counterSizeCalibration from "./counterSizeCalibration.json";
 import {NATIVE_EVIDENCE_PROTOCOL,NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,NATIVE_LOCAL_PROOF_MODEL,nativeEvidenceIdentity,nativeEvidenceUpload,requireEvidenceObservation,validateNativeEvidence,localEvidenceSource,nativeEvidenceReceipt,isNativeLocalEvidenceSource,buildNativeAutomaticValidationProof} from "./nativeLocalEvidence";
 import { LOCAL_LEDGER_PROTOCOL, localLedgerInputSchema, parseLocalLedger } from "./localCupLedger";
+import { localLedgerRouteFailure } from "./localLedgerRouteErrors";
 import { PlatformGlassStore, PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
 import { DIRECTIONAL_HANDOFF_PROTOCOL, DIRECTIONAL_HANDOFF_RECEIPT_PROTOCOL, directionalHandoffInputSchema, readDirectionalHandoffReceipt, readDirectionalHandoffs, saveDirectionalHandoffs } from "./directionalHandoff";
 import { NativeLedgerFenceHoldError } from "./localCupLedgerObjectFence";
@@ -974,8 +975,7 @@ export const appRouter = router({
         catch{throw new TRPCError({code:"BAD_REQUEST",message:"Invalid local detection ledger"});}
         try{return await saveLocalLedger(new PlatformLocalLedgerStore(),parsed,store.id,store.timezone);}
         catch(error){
-          const conflict=error instanceof Error && /conflict|stale|omitted|changed|reopened|mismatch/.test(error.message);
-          throw new TRPCError({code:conflict?"CONFLICT":"INTERNAL_SERVER_ERROR",message:conflict?"Ledger version conflict; reconcile before retrying":"Local detection storage unavailable; no receipt confirmed"});
+          throw new TRPCError(localLedgerRouteFailure(error,"submit"));
         }
       }),
     localCupLedgerReceipt: publicProcedure
@@ -986,7 +986,7 @@ export const appRouter = router({
         if(!store){recordCredentialFailure("frigate",clientKey);throw new TRPCError({code:"UNAUTHORIZED",message:"Unauthorized"});}
         clearCredentialFailures("frigate",clientKey);
         try{return {receipt:await readLocalLedgerReceipt(new PlatformLocalLedgerStore(),store.id,input.deviceId,input.businessDate,store.timezone)};}
-        catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Local receipt is not available"});}
+        catch(error){throw new TRPCError(localLedgerRouteFailure(error,"receipt"));}
       }),
     directionalHandoffCapabilities: publicProcedure.query(() => ({
       protocol: DIRECTIONAL_HANDOFF_PROTOCOL,
