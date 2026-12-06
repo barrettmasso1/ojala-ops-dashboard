@@ -1,0 +1,60 @@
+--- a/ojala_camara.py
++++ b/ojala_camara.py
+@@ -446,7 +446,19 @@
+     if reference_labels:
+         if len(features) != 4 or set(reference_labels) != SIZES or any(f is None for f in features):
+             raise ValueError('Four identifiable cups are needed for calibration')
+-        return {'zone': coordinates, 'references': [dict(size=s, feature=f) for s, f in zip(reference_labels, features, strict=True)]}
++        profile = {'zone': coordinates, 'references': [dict(size=s, feature=f) for s, f in zip(reference_labels, features, strict=True)]}
++        # Archive original pixels BEFORE returning a publishable calibration.
++        # Existing profiles/inference are untouched; missing old RAWs are never
++        # reconstructed or replaced by thumbnails or a new camera frame.
++        from reference_archive import archive_reference_model
++        from emergency_storage import verify_emergency
++        def storage_guard(target, requested):
++            return verify_emergency(Path('/home/ojala/frigate'), target,
++                                    writable=True, required_bytes=requested)
++        archive_reference_model(profile, {image_hash: raw},
++                                SIZE_CODE.parent / 'counter-reference-archive',
++                                feature_extractor=descriptor, storage_guard=storage_guard)
++        return profile
+ 
+     if profile is None:
+         profile = json.loads(SIZE_REFERENCES.read_text())
+--- a/evaluate_native.py
++++ b/evaluate_native.py
+@@ -5,17 +5,33 @@
+ from size_classifier import descriptor,sha,canonical
+ from ledger import overlap
+ from PIL import Image
++from reference_archive import archive_reference_model, archived_original, publish_verified_model
++from emergency_storage import verify_emergency
+ p=Path('/tmp/externo/home-ojala/ojala-active-evidence-20261017/recovery-debug-20261102/agent')
+ g,masks=geometry();weights=Path('/tmp/externo/home-ojala/frigate/training/yolov8n.pt')
+ config=json.load(open(p/'ledger-config.private.json'))
+ binding=dict(deviceId=config['deviceId'],cameraName='handoff',detectorModelSha256=config['expectedModelSha256'],zoneSha256=sha(canonical(g)))
+ profile=json.load(open('/home/ojala/.local/share/ojala-camera-check/size-preview.json'))
+ refs=profile['references'][:]
++originals={};provenance={}
+ for f in Path('.').glob('ref-*.json'):
+  raw=f.with_suffix('.jpg').read_bytes();d=json.loads(f.read_text())
+  refs.append(dict(size=f.stem.split('-')[1],feature=descriptor(raw,d['cup']['box'],sha(raw))))
++ originals[sha(raw)]=raw
++ if 'origin' in d:provenance[sha(raw)]=d['origin']
+ model=dict(protocol='ojala_counter_references_v1',binding=binding,localizerSha256=sha(weights.read_bytes()),references=refs)
+-Path('native-counter-calibration.json').write_text(canonical(model))
++archive=p/'counter-reference-archive'
++for ref in refs:
++ image_hash=ref['feature']['imageSha256']
++ if image_hash not in originals:originals[image_hash]=archived_original(archive,image_hash)
++def storage_guard(target,requested):
++ return verify_emergency(Path('/home/ojala/frigate'),target,writable=True,required_bytes=requested)
++archive_receipt=archive_reference_model(model,originals,archive,feature_extractor=descriptor,
++                                      storage_guard=storage_guard,provenance=provenance)
++# A different existing model is preserved: new calibration publication needs
++# a distinct output and separately reviewed installation; there is no force.
++publish_verified_model(model,Path('native-counter-calibration.json').absolute(),archive,
++                       archive_receipt,storage_guard=storage_guard)
+ m=init(weights);db=sqlite3.connect('file:'+str(p/'ledger-state/ledger.sqlite3')+'?mode=ro',uri=True)
+ for (payload,) in db.execute("select payload from observations where day='2026-11-30' order by source_id"):
+  row=json.loads(payload);ev=row.get('sameFrameEvidence')

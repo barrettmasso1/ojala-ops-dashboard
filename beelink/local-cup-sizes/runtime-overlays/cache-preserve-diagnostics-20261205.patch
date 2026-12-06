@@ -1,0 +1,623 @@
+--- a/beelink/local-cup-sizes/counter_jobs.py
++++ b/beelink/local-cup-sizes/counter_jobs.py
+@@ -234,7 +234,12 @@
+     if args.weights is None or args.sync_config is None:
+         parser.error('--weights and --sync-config are required for the normal worker')
+     # Read-only diagnostics do not load a model runner or private client.
++    import bar_detector
++    import counter_reference
++    import size_classifier
+     from bar_detector import analyze, init
++    from cache_policy import algorithm_fingerprint
++    from cache_store import locked_cache, source_snapshot_unchanged
+     from native_sync import NativeHttp, SyncError
+     sync=json.loads(args.sync_config.read_text())
+     client=NativeHttp(sync['apiOrigin'],sync['machineCredentialFile'],sync['storeId'])
+@@ -242,6 +247,9 @@
+     args.cache.mkdir(mode=0o700,parents=True,exist_ok=True)
+     model=json.loads(args.model.read_text())
+     fingerprint=sha(canonical(model))
++    algorithm=algorithm_fingerprint(Path(counter_reference.__file__).read_bytes(),
++                                    Path(bar_detector.__file__).read_bytes(),
++                                    Path(size_classifier.__file__).read_bytes())
+     if sha(args.weights.read_bytes())!=model['localizerSha256']:
+         raise ValueError('unexpected_localizer_weights')
+     detector=init(args.weights)
+@@ -272,21 +280,34 @@
+                 proof=row['sameFrameEvidence']
+                 key=sha(canonical([fingerprint,mask_hash,proof['imageSha256'],proof['targetBox']]))
+                 path=args.cache/(source+'.json')
+-                if path.exists() and json.loads(path.read_text()).get('key')==key:
+-                    continue
+-                image=root/'evidence'/(proof['imageSha256']+'.jpg')
+-                if image.is_symlink() or not image.is_file() or image.stat().st_size>8*1024*1024:
+-                    continue
+-                pixels=image.read_bytes()
+-                if sha(pixels)!=proof['imageSha256']:
+-                    continue
+-                cups,_=analyze(detector,pixels,geom,masks)
+-                assessment,diagnostics=classify_with_diagnostics(pixels,cups,row,model)
+-                atomic(path,dict(key=key,sourceEventId=row['sourceEventId'],imageSha256=proof['imageSha256'],
+-                                 targetBox=proof['targetBox'],model=fingerprint,assessment=assessment,
+-                                 diagnosticKey=diagnostic_key(key),diagnostics=diagnostics))
+-                print(row['sourceEventId'],assessment['size'] if assessment else 'unknown',
+-                      diagnostics['reason'],flush=True)
++                with locked_cache(path,key,algorithm) as cached:
++                    if cached.skip:
++                        continue
++                    # Replayed backlogs must obey the existing thermal guard
++                    # between images, not only once before an entire backlog.
++                    current_temperature=temperature()
++                    if current_temperature is None or current_temperature>=95:
++                        break
++                    image=root/'evidence'/(proof['imageSha256']+'.jpg')
++                    if image.is_symlink() or not image.is_file() or image.stat().st_size>8*1024*1024:
++                        continue
++                    pixels=image.read_bytes()
++                    if sha(pixels)!=proof['imageSha256']:
++                        continue
++                    # Preserve human reviews/source flags changed after this read.
++                    if not source_snapshot_unchanged(args.ledger,source,raw):
++                        continue
++                    if not cached.prepare_update():
++                        continue
++                    cups,_=analyze(detector,pixels,geom,masks)
++                    assessment,diagnostics=classify_with_diagnostics(pixels,cups,row,model)
++                    if not source_snapshot_unchanged(args.ledger,source,raw):
++                        continue
++                    cached.commit(dict(key=key,sourceEventId=row['sourceEventId'],imageSha256=proof['imageSha256'],
++                                       targetBox=proof['targetBox'],model=fingerprint,assessment=assessment,
++                                       diagnosticKey=diagnostic_key(key),diagnostics=diagnostics))
++                    print(row['sourceEventId'],assessment['size'] if assessment else 'unknown',
++                          diagnostics['reason'],flush=True)
+         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
+             print('Classification retry',type(exc).__name__,flush=True)
+         time.sleep(5)
+--- /dev/null
++++ b/beelink/local-cup-sizes/cache_policy.py
+@@ -0,0 +1,73 @@
++"""Version abstention caches without relabeling prior assessments.
++
++Pure decisions and hashes: no I/O, model loading, decoding or approval operations.
++"""
++from dataclasses import dataclass
++import hashlib
++import json
++
++
++PROTOCOL = "ojala_counter_abstention_cache_v1"
++
++
++class CacheConflict(ValueError):
++    """Preserve the cache and require inspection instead of overwriting it."""
++
++
++def canonical(value):
++    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
++
++
++def digest(value):
++    return hashlib.sha256(value).hexdigest()
++
++
++def algorithm_fingerprint(counter_reference_source, bar_detector_source, size_classifier_source=None, *, protocol=PROTOCOL):
++    """Hash implementation bytes and policy protocol, never paths or secrets."""
++    if not isinstance(counter_reference_source, bytes) or not isinstance(bar_detector_source, bytes):
++        raise ValueError("algorithm_sources_must_be_bytes")
++    if not isinstance(protocol, str) or not protocol:
++        raise ValueError("cache_protocol_required")
++    sources = {
++        "counter_reference.py": digest(counter_reference_source),
++        "bar_detector.py": digest(bar_detector_source),
++    }
++    if size_classifier_source is not None:
++        if not isinstance(size_classifier_source, bytes):
++            raise ValueError("descriptor_source_must_be_bytes")
++        sources["size_classifier.py"] = digest(size_classifier_source)
++    return digest(canonical({
++        "protocol": protocol,
++        "sources": sources,
++    }))
++
++
++@dataclass(frozen=True)
++class Decision:
++    skip: bool
++    reason: str
++
++
++def cache_decision(saved, expected_key, algorithm):
++    """Preserve positive/protected records; replay only unversioned/stale nulls."""
++    if not isinstance(expected_key, str) or not expected_key:
++        raise ValueError("cache_key_required")
++    if not isinstance(algorithm, str) or len(algorithm) != 64 or any(c not in "0123456789abcdef" for c in algorithm):
++        raise ValueError("algorithm_fingerprint_required")
++    if saved is None:
++        return Decision(False, "new_observation")
++    if not isinstance(saved, dict):
++        raise CacheConflict("invalid_cache_object")
++    if saved.get("ownerSizeReview") or saved.get("sourceFalsePositive"):
++        return Decision(True, "protected_observation")
++    # Fail closed on unfamiliar formats. A changed image/model/mask/box is a
++    # legitimately new identity, as in the original worker, not a code replay.
++    if "assessment" not in saved:
++        return Decision(True, "unrecognized_cache_preserved")
++    if saved.get("key") != expected_key:
++        return Decision(False, "observation_identity_changed")
++    if saved["assessment"] is not None:
++        return Decision(True, "existing_assessment_preserved")
++    if saved.get("algorithmFingerprint") == algorithm:
++        return Decision(True, "abstention_already_evaluated")
++    return Decision(False, "abstention_algorithm_changed")
+--- /dev/null
++++ b/beelink/local-cup-sizes/cache_store.py
+@@ -0,0 +1,168 @@
++"""Durable, bounded local-cache updates; never updates the source ledger."""
++from contextlib import contextmanager
++import fcntl
++import json
++import os
++from pathlib import Path
++import sqlite3
++import stat
++import tempfile
++
++from cache_policy import PROTOCOL, CacheConflict, cache_decision, canonical, digest
++
++MAX_CACHE_BYTES = 8 * 1024 * 1024
++
++
++def _read_regular(path):
++    try:
++        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
++    except FileNotFoundError:
++        return None
++    with os.fdopen(fd, "rb") as stream:
++        info = os.fstat(stream.fileno())
++        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CACHE_BYTES:
++            raise CacheConflict("unsafe_cache_file")
++        data = stream.read(MAX_CACHE_BYTES + 1)
++        if len(data) > MAX_CACHE_BYTES:
++            raise CacheConflict("cache_too_large")
++        return data
++
++
++def _fsync_dir(path):
++    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++    try:
++        os.fsync(fd)
++    finally:
++        os.close(fd)
++
++
++def _history_dir(path):
++    try:
++        path.mkdir(mode=0o700)
++        _fsync_dir(path.parent)
++    except FileExistsError:
++        pass
++    if not stat.S_ISDIR(path.lstat().st_mode):
++        raise CacheConflict("unsafe_cache_history_directory")
++
++
++def _immutable_file(path, data):
++    """Create and sync an append-only record; refuse collisions/partial files."""
++    try:
++        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
++    except FileExistsError:
++        if _read_regular(path) != data:
++            raise CacheConflict("cache_history_collision")
++        # A previous interrupted attempt may have created bytes but failed at
++        # fsync. Re-establish durability before trusting an existing backup.
++        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++        _fsync_dir(path.parent)
++        return False
++    with os.fdopen(fd, "wb") as stream:
++        stream.write(data)
++        stream.flush()
++        os.fsync(stream.fileno())
++    _fsync_dir(path.parent)
++    return True
++
++
++class CacheSession:
++    def __init__(self, path, expected_key, algorithm):
++        self.path = path
++        self.key = expected_key
++        self.algorithm = algorithm
++        self.original = _read_regular(path)
++        self.saved = None if self.original is None else json.loads(self.original)
++        if self.original is not None and self.saved is None:
++            raise CacheConflict("invalid_null_cache_document")
++        self.decision = cache_decision(self.saved, expected_key, algorithm)
++        self.prepared = False
++        self.committed = False
++        self.backup_sha256 = None
++
++    @property
++    def skip(self):
++        return self.decision.skip
++
++    def prepare_update(self):
++        """Back up before inference; failures may retry the local computation.
++
++        Only a completed result, including a completed abstention, stores the
++        algorithm fingerprint. A crash cannot permanently freeze an observation.
++        """
++        if self.skip:
++            return False
++        if self.prepared or self.committed:
++            raise CacheConflict("cache_update_already_prepared")
++        if _read_regular(self.path) != self.original:
++            raise CacheConflict("cache_changed_before_attempt")
++        history = self.path.parent / "cache-history"
++        _history_dir(history)
++        if self.original is not None:
++            self.backup_sha256 = digest(self.original)
++            _immutable_file(history / (self.path.name + "." + self.backup_sha256 + ".backup.json"), self.original)
++        self.prepared = True
++        return True
++
++    def commit(self, result):
++        if not self.prepared or self.committed:
++            raise CacheConflict("cache_update_not_committable")
++        if not isinstance(result, dict) or result.get("key") != self.key or "assessment" not in result:
++            raise CacheConflict("invalid_cache_result")
++        if "algorithmFingerprint" in result and result["algorithmFingerprint"] != self.algorithm:
++            raise CacheConflict("result_algorithm_mismatch")
++        value = dict(result, algorithmFingerprint=self.algorithm, cacheProtocol=PROTOCOL)
++        if self.backup_sha256 is not None:
++            value["previousCacheSha256"] = self.backup_sha256
++        data = canonical(value)
++        if len(data) > MAX_CACHE_BYTES:
++            raise CacheConflict("cache_result_too_large")
++        fd, temp_name = tempfile.mkstemp(prefix="." + self.path.name + ".", suffix=".tmp", dir=self.path.parent)
++        temp = Path(temp_name)
++        try:
++            with os.fdopen(fd, "wb") as stream:
++                stream.write(data)
++                stream.flush()
++                os.fsync(stream.fileno())
++            if _read_regular(self.path) != self.original:
++                raise CacheConflict("cache_changed_before_commit")
++            os.replace(temp, self.path)
++            _fsync_dir(self.path.parent)
++            self.committed = True
++        finally:
++            if temp.exists():
++                temp.unlink()  # Only this attempt's unpublished temporary file.
++
++
++@contextmanager
++def locked_cache(path, expected_key, algorithm):
++    """Serialize cooperating workers; never write the source ledger or model."""
++    path = Path(path)
++    if not stat.S_ISDIR(path.parent.lstat().st_mode):
++        raise CacheConflict("unsafe_cache_directory")
++    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
++    try:
++        if not stat.S_ISREG(os.fstat(fd).st_mode):
++            raise CacheConflict("unsafe_cache_lock")
++        fcntl.flock(fd, fcntl.LOCK_EX)
++        yield CacheSession(path, expected_key, algorithm)
++    finally:
++        os.close(fd)
++
++
++def source_snapshot_unchanged(ledger, observation_id, expected_payload):
++    """Fresh read: the worker's open result cursor can hold an older WAL snapshot.
++
++    This is not a SQL+filesystem transaction. The existing downstream consumer
++    must still preserve owner reviews/source exclusions at publication time.
++    """
++    db = sqlite3.connect(Path(ledger).resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
++    try:
++        db.execute("PRAGMA query_only=ON")
++        return db.execute("select payload from observations where id=?", (observation_id,)).fetchone() == (expected_payload,)
++    finally:
++        db.close()
+--- /dev/null
++++ b/beelink/local-cup-sizes/test_counter_cache.py
+@@ -0,0 +1,298 @@
++"""Isolated fixtures only: no camera, production cache, network or credentials."""
++import ast
++import concurrent.futures
++import hashlib
++import importlib.util
++import json
++from pathlib import Path
++import sqlite3
++import stat
++import sys
++import tempfile
++import threading
++import types
++import unittest
++from unittest import mock
++
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE))
++from cache_policy import PROTOCOL, CacheConflict, algorithm_fingerprint, cache_decision, canonical, digest
++from cache_store import locked_cache, source_snapshot_unchanged
++
++A = algorithm_fingerprint(b"reference-v1", b"detector-v1")
++B = algorithm_fingerprint(b"reference-v2", b"detector-v1")
++
++
++class PolicyTests(unittest.TestCase):
++    def test_deterministic(self):
++        self.assertEqual(A, algorithm_fingerprint(b"reference-v1", b"detector-v1"))
++
++    def test_reference_change(self):
++        self.assertNotEqual(A, B)
++
++    def test_detector_change(self):
++        self.assertNotEqual(A, algorithm_fingerprint(b"reference-v1", b"detector-v2"))
++
++    def test_protocol_change(self):
++        self.assertNotEqual(A, algorithm_fingerprint(b"reference-v1", b"detector-v1", protocol="next"))
++
++    def test_descriptor_change(self):
++        first = algorithm_fingerprint(b"reference-v1", b"detector-v1", b"descriptor-v1")
++        second = algorithm_fingerprint(b"reference-v1", b"detector-v1", b"descriptor-v2")
++        self.assertNotEqual(first, second)
++
++    def test_no_paths_or_images_in_fingerprint(self):
++        expected = digest(canonical({"protocol": PROTOCOL, "sources": {
++            "counter_reference.py": digest(b"reference-v1"), "bar_detector.py": digest(b"detector-v1")}}))
++        self.assertEqual(A, expected)
++
++    def test_legacy_null_replays(self):
++        self.assertFalse(cache_decision({"key": "same", "assessment": None}, "same", A).skip)
++
++    def test_current_null_skips(self):
++        self.assertTrue(cache_decision({"key": "same", "assessment": None, "algorithmFingerprint": A}, "same", A).skip)
++
++    def test_new_algorithm_null_replays(self):
++        self.assertFalse(cache_decision({"key": "same", "assessment": None, "algorithmFingerprint": A}, "same", B).skip)
++
++    def test_new_identity_null_replays(self):
++        self.assertFalse(cache_decision({"key": "old", "assessment": None, "algorithmFingerprint": A}, "new", A).skip)
++
++    def test_any_existing_assessment_preserved_for_same_identity(self):
++        for assessment in ({"size": "mediano"}, {}, False, 0, "unexpected"):
++            with self.subTest(assessment=assessment):
++                self.assertTrue(cache_decision({"key": "same", "assessment": assessment}, "same", B).skip)
++
++    def test_existing_assessment_new_identity_is_eligible(self):
++        self.assertFalse(cache_decision({"key": "old", "assessment": {"size": "mediano"}}, "new", B).skip)
++
++    def test_human_review_stays_protected_for_new_identity(self):
++        self.assertTrue(cache_decision({"key": "old", "assessment": None, "ownerSizeReview": {"size": "chico"}}, "new", B).skip)
++
++    def test_owner_review_preserved(self):
++        self.assertTrue(cache_decision({"key": "same", "assessment": None, "ownerSizeReview": {"size": "chico"}}, "same", A).skip)
++
++    def test_false_positive_preserved(self):
++        self.assertTrue(cache_decision({"key": "same", "assessment": None, "sourceFalsePositive": True}, "same", A).skip)
++
++    def test_unfamiliar_cache_preserved(self):
++        self.assertTrue(cache_decision({"key": "same", "other": "metadata"}, "same", A).skip)
++
++    def test_invalid_fingerprint_rejected(self):
++        with self.assertRaises(ValueError):
++            cache_decision(None, "same", "")
++
++    def test_sources_must_be_bytes(self):
++        with self.assertRaises(ValueError):
++            algorithm_fingerprint("reference", b"detector")
++
++    def test_policy_has_no_io_imports(self):
++        tree = ast.parse((HERE / "cache_policy.py").read_text())
++        imports = [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
++        imports += [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
++        self.assertEqual(set(imports), {"dataclasses", "hashlib", "json"})
++
++
++class StoreTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.root = Path(self.tmp.name)
++        self.path = self.root / "observation.json"
++        self.original = b'{ "key": "identity", "assessment": null, "diagnostics": {"kept":true} }\n'
++        self.path.write_bytes(self.original)
++
++    def result(self, assessment=None):
++        return {"key": "identity", "assessment": assessment, "sourceEventId": "fixture-only"}
++
++    def test_backup_exact_before_commit_and_no_repeat(self):
++        with locked_cache(self.path, "identity", A) as session:
++            self.assertTrue(session.prepare_update())
++            backups = list((self.root / "cache-history").glob("*.backup.json"))
++            self.assertEqual(len(backups), 1)
++            self.assertEqual(backups[0].read_bytes(), self.original)
++            self.assertEqual(self.path.read_bytes(), self.original)
++            session.commit(self.result())
++        saved = json.loads(self.path.read_bytes())
++        self.assertEqual(saved["key"], "identity")
++        self.assertEqual(saved["algorithmFingerprint"], A)
++        self.assertEqual(saved["previousCacheSha256"], digest(self.original))
++        with locked_cache(self.path, "identity", A) as session:
++            self.assertTrue(session.skip)
++            self.assertFalse(session.prepare_update())
++
++    def test_two_completed_algorithm_updates_keep_both_backups(self):
++        for algorithm in (A, B):
++            with locked_cache(self.path, "identity", algorithm) as session:
++                self.assertTrue(session.prepare_update())
++                session.commit(self.result())
++        self.assertFalse(list((self.root / "cache-history").glob("*.attempt.json")))
++        self.assertEqual(len(list((self.root / "cache-history").glob("*.backup.json"))), 2)
++
++    def test_crashed_local_inference_can_retry_and_then_stays_completed(self):
++        with self.assertRaisesRegex(RuntimeError, "fixture failure"):
++            with locked_cache(self.path, "identity", A) as session:
++                self.assertTrue(session.prepare_update())
++                raise RuntimeError("fixture failure")
++        self.assertEqual(self.path.read_bytes(), self.original)
++        with locked_cache(self.path, "identity", A) as session:
++            self.assertTrue(session.prepare_update())
++            session.commit(self.result())
++        with locked_cache(self.path, "identity", A) as session:
++            self.assertTrue(session.skip)
++
++    def test_existing_result_never_relabelled(self):
++        self.path.write_bytes(canonical(self.result({"size": "mediano", "approved": True})))
++        before = self.path.read_bytes()
++        with locked_cache(self.path, "identity", B) as session:
++            self.assertTrue(session.skip)
++            self.assertFalse(session.prepare_update())
++        self.assertEqual(self.path.read_bytes(), before)
++        self.assertFalse((self.root / "cache-history").exists())
++
++    def test_new_identity_reclassifies_existing_ai_result_with_exact_backup(self):
++        old = canonical(self.result({"size": "mediano"}))
++        self.path.write_bytes(old)
++        with locked_cache(self.path, "new-identity", B) as session:
++            self.assertFalse(session.skip)
++            self.assertTrue(session.prepare_update())
++            session.commit({"key": "new-identity", "assessment": None})
++        self.assertEqual(json.loads(self.path.read_bytes())["key"], "new-identity")
++        self.assertEqual(next((self.root / "cache-history").glob("*.backup.json")).read_bytes(), old)
++
++    def test_external_change_during_inference_preserved(self):
++        external = canonical(self.result({"size": "chico", "reviewer": "fixture-owner"}))
++        with locked_cache(self.path, "identity", A) as session:
++            self.assertTrue(session.prepare_update())
++            self.path.write_bytes(external)
++            with self.assertRaisesRegex(CacheConflict, "cache_changed_before_commit"):
++                session.commit(self.result())
++        self.assertEqual(self.path.read_bytes(), external)
++        self.assertEqual(next((self.root / "cache-history").glob("*.backup.json")).read_bytes(), self.original)
++
++    def test_external_change_before_claim_preserved(self):
++        with locked_cache(self.path, "identity", A) as session:
++            self.path.write_bytes(b'{"assessment":{"size":"litro"}}')
++            with self.assertRaisesRegex(CacheConflict, "before_attempt"):
++                session.prepare_update()
++
++    def test_backup_failure_stops_without_claim_or_overwrite(self):
++        with locked_cache(self.path, "identity", A) as session:
++            with mock.patch("cache_store._immutable_file", side_effect=OSError("fixture disk full")):
++                with self.assertRaises(OSError):
++                    session.prepare_update()
++        self.assertEqual(self.path.read_bytes(), self.original)
++        self.assertFalse(list((self.root / "cache-history").glob("*.attempt.json")))
++
++    def test_fsync_failure_preserves_original(self):
++        with locked_cache(self.path, "identity", A) as session:
++            self.assertTrue(session.prepare_update())
++            with mock.patch("cache_store.os.fsync", side_effect=OSError("fixture fsync failure")):
++                with self.assertRaises(OSError):
++                    session.commit(self.result())
++        self.assertEqual(self.path.read_bytes(), self.original)
++
++    def test_history_collision_is_not_overwritten(self):
++        history = self.root / "cache-history"
++        history.mkdir()
++        backup = history / (self.path.name + "." + digest(self.original) + ".backup.json")
++        backup.write_bytes(b"wrong-history")
++        with locked_cache(self.path, "identity", A) as session:
++            with self.assertRaisesRegex(CacheConflict, "history_collision"):
++                session.prepare_update()
++        self.assertEqual(backup.read_bytes(), b"wrong-history")
++        self.assertEqual(self.path.read_bytes(), self.original)
++
++    def test_symlink_cache_rejected(self):
++        link = self.root / "link.json"
++        link.symlink_to(self.path)
++        with self.assertRaises(OSError):
++            with locked_cache(link, "identity", A):
++                self.fail("symlink accepted")
++
++    def test_symlink_history_rejected(self):
++        elsewhere = self.root / "elsewhere"
++        elsewhere.mkdir()
++        (self.root / "cache-history").symlink_to(elsewhere, target_is_directory=True)
++        with locked_cache(self.path, "identity", A) as session:
++            with self.assertRaises(CacheConflict):
++                session.prepare_update()
++        self.assertEqual(list(elsewhere.iterdir()), [])
++
++    def test_malformed_cache_not_replaced(self):
++        for contents in (b"null", b"[1]", b"not-json"):
++            self.path.write_bytes(contents)
++            with self.assertRaises(ValueError):
++                with locked_cache(self.path, "identity", A):
++                    self.fail("malformed cache accepted")
++            self.assertEqual(self.path.read_bytes(), contents)
++
++    def test_secure_permissions(self):
++        with locked_cache(self.path, "identity", A) as session:
++            session.prepare_update()
++            session.commit(self.result())
++        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
++        self.assertEqual(stat.S_IMODE((self.root / "cache-history").stat().st_mode), 0o700)
++        for p in (self.root / "cache-history").iterdir():
++            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
++
++    def test_new_cache_creation(self):
++        new = self.root / "new.json"
++        with locked_cache(new, "identity", A) as session:
++            self.assertTrue(session.prepare_update())
++            session.commit(self.result())
++        self.assertEqual(json.loads(new.read_bytes())["algorithmFingerprint"], A)
++
++    def test_result_identity_change_rejected(self):
++        with locked_cache(self.path, "identity", A) as session:
++            session.prepare_update()
++            with self.assertRaises(CacheConflict):
++                session.commit({"key": "other", "assessment": None})
++        self.assertEqual(self.path.read_bytes(), self.original)
++
++    def test_commit_requires_claim_and_only_once(self):
++        with locked_cache(self.path, "identity", A) as session:
++            with self.assertRaises(CacheConflict):
++                session.commit(self.result())
++            session.prepare_update()
++            session.commit(self.result())
++            with self.assertRaises(CacheConflict):
++                session.commit(self.result())
++
++    def test_parallel_workers_only_one_inference(self):
++        start = threading.Barrier(2)
++        inferred = []
++        def worker():
++            start.wait(timeout=5)
++            with locked_cache(self.path, "identity", A) as session:
++                if not session.skip and session.prepare_update():
++                    inferred.append(1)
++                    session.commit(self.result())
++        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
++            futures = [pool.submit(worker) for _ in range(2)]
++            for future in futures:
++                future.result(timeout=5)
++        self.assertEqual(len(inferred), 1)
++
++    def test_fresh_sqlite_reader_sees_review_hidden_by_existing_wal_snapshot(self):
++        ledger = self.root / "source.sqlite3"
++        writer = sqlite3.connect(ledger)
++        self.addCleanup(writer.close)
++        writer.execute("PRAGMA journal_mode=WAL")
++        writer.execute("create table observations(id text primary key,payload text)")
++        writer.executemany("insert into observations values(?,?)", [("a", "original"), ("b", "other")])
++        writer.commit()
++        reader = sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)
++        self.addCleanup(reader.close)
++        cursor = reader.execute("select id,payload from observations order by id")
++        self.assertEqual(cursor.fetchone(), ("a", "original"))
++        self.assertTrue(source_snapshot_unchanged(ledger, "a", "original"))
++        writer.execute("update observations set payload=? where id='a'", ('{"ownerSizeReview":{"size":"chico"}}',))
++        writer.commit()
++        self.assertEqual(reader.execute("select payload from observations where id='a'").fetchone(), ("original",))
++        self.assertFalse(source_snapshot_unchanged(ledger, "a", "original"))
++        cursor.close()
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
