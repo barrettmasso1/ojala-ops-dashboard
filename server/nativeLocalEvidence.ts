@@ -6,7 +6,7 @@ import {isHandoffCaptureZoneCoherent,parseStoredHandoffZoneGeometry} from "./han
 import {validateVerifiedZoneNormalization} from "./handoffZoneNormalization";
 import type {PersistedHandoffRow} from "./handoffDurableReceipt";
 import {nativeEvidenceZoneBlocker} from "./nativeEvidenceBlocker";
-import {historicalZoneRebindAuditSchema,readNativeHistoricalZoneAudit} from "./nativeHistoricalZoneAudit";
+import {historicalZoneRebindAuditSchema,nativeRebindLedgerBindingSchema,readNativeHistoricalZoneAudit} from "./nativeHistoricalZoneAudit";
 
 export const NATIVE_EVIDENCE_PROTOCOL="ojala_local_cup_evidence_v1";
 export const NATIVE_EVIDENCE_RECEIPT="ojala_local_cup_evidence_receipt_v1";
@@ -36,6 +36,7 @@ const nativeAutomaticValidationProofSchema=z.object({
  physicalDeliveryCountCreated:z.literal(false),countsAreSales:z.literal(false),evidenceOrigin:z.literal("verified_snapshot"),imageKey:z.string().min(1).max(512),
  sourceDetectorModelHash:z.string().max(100).nullable(),sourceDetectorType:z.string().max(50).nullable(),validatedAt:iso,
  historicalZoneRebindAudit:historicalZoneRebindAuditSchema.optional(),
+ ledgerVersionBinding:nativeRebindLedgerBindingSchema.optional(),
 }).strict();
 export type NativeAutomaticValidationProof=z.infer<typeof nativeAutomaticValidationProofSchema>;
 export function parseNativeAutomaticValidationProof(value:unknown){return nativeAutomaticValidationProofSchema.parse(value);}

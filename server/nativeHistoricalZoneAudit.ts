@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { handoffZoneConfigSha256, parseStoredHandoffZoneGeometry } from "./handoffZoneGeometry";
+import { localLedgerVersionBindingSchema } from "./localCupLedger";
 import type { FrigateCameraZone, FrigateHandoffVisualEvent } from "../drizzle/schema";
 
 export const NATIVE_HISTORICAL_REBIND_PROTOCOL = "ojala_native_historical_zone_rebind_v1";
@@ -12,6 +13,10 @@ const snapshotSchema = z.object({
   try { return handoffZoneConfigSha256(parseStoredHandoffZoneGeometry(s.geometryJson)) === s.normalizedSha256; }
   catch { return false; }
 }, "Invalid audited geometry");
+export const nativeRebindLedgerBindingSchema=localLedgerVersionBindingSchema.extend({
+  fenceToken:z.string().uuid(),fencedEtag:z.string().max(1024).regex(/^"[\x21\x23-\x7e\x80-\xff]+"$/),operationSha256:sha,
+}).strict();
+export type NativeRebindLedgerBinding=z.infer<typeof nativeRebindLedgerBindingSchema>;
 const entrySchema = z.object({
   administratorUserId: positiveId,
   reboundAt: z.iso.datetime(),
@@ -20,6 +25,7 @@ const entrySchema = z.object({
   activeZoneFingerprint: sha,
   before: snapshotSchema,
   after: snapshotSchema,
+  ledgerVersionBinding:nativeRebindLedgerBindingSchema.optional(),
 }).strict();
 export const historicalZoneRebindAuditSchema = z.object({
   protocol: z.literal(NATIVE_HISTORICAL_REBIND_PROTOCOL),
@@ -29,6 +35,8 @@ export const historicalZoneRebindAuditSchema = z.object({
   immutableFingerprint: sha,
   entries: z.array(entrySchema).min(1).max(25),
 }).strict().superRefine((audit, ctx) => {
+  for(const entry of audit.entries)if(entry.ledgerVersionBinding&&entry.ledgerVersionBinding.observationId!==audit.observationId)
+    ctx.addIssue({code:"custom",message:"Ledger observation binding mismatch"});
   for (let i = 1; i < audit.entries.length; i++) {
     if (JSON.stringify(audit.entries[i - 1].after) !== JSON.stringify(audit.entries[i].before)) {
       ctx.addIssue({ code: "custom", message: "Discontinuous repair audit" });

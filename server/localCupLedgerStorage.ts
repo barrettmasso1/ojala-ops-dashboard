@@ -5,6 +5,9 @@ import { checkStored, compareRevision, ledgerStorageKey, localLedgerReceipt, par
 
 export type BlobRead={text:string;etag:string};
 export interface LocalLedgerBlobStore {
+  /** Server adapter contract, never caller input. A cached GET is acceptable
+   * ONLY after CAS ACK + readback of a never-before-used UUID/exact bytes. */
+  readonly objectFenceCapabilities?: {conditionalPutAtOrigin:true;stableObjectIdentity:true};
   read(key:string):Promise<BlobRead|null>;
   compareAndPut(key:string,text:string,expectedEtag:string|null):Promise<void>;
 }
@@ -28,6 +31,21 @@ const validateUrl=(raw:string,allowLedgerReadHost:boolean)=>{
 };
 const safeReadUrl=(raw:string)=>validateUrl(raw,true);
 const safePutUrl=(raw:string)=>validateUrl(raw,false);
+/** Native ledger CAS must reach S3 itself, not an arbitrary AWS proxy/service.
+ * SigV4 endpoint/credential scope is checked locally before dispatch. This is
+ * enforcement of the documented S3 contract, NOT an online deployment proof. */
+export function nativeLedgerCasPutUrl(raw:string) {
+  const u=safePutUrl(raw),host=u.hostname;
+  const direct=/^(?:[a-z0-9][a-z0-9.-]*\.)?s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$/.test(host);
+  const credential=u.searchParams.get("X-Amz-Credential")??"",signedHeaders=(u.searchParams.get("X-Amz-SignedHeaders")??"").split(";");
+  if(!direct||u.hash||u.searchParams.get("X-Amz-Algorithm")!=="AWS4-HMAC-SHA256"
+    ||!/^.+\/\d{8}\/[a-z0-9-]+\/s3\/aws4_request$/.test(credential)
+    ||!signedHeaders.includes("host")||!/^\d+$/.test(u.searchParams.get("X-Amz-Expires")??"")
+    ||!/^\d{8}T\d{6}Z$/.test(u.searchParams.get("X-Amz-Date")??"")
+    ||! /^[a-f0-9]{64}$/.test(u.searchParams.get("X-Amz-Signature")??""))
+    throw Error("native_rebind_object_fence_cas_destination_unavailable");
+  return u;
+}
 async function limitedText(response:Response,max:number) {
   if(Number(response.headers.get("content-length")||0)>max)throw Error("storage_object_too_large");
   if(!response.body)throw Error("storage_body_missing");
@@ -39,6 +57,7 @@ async function limitedText(response:Response,max:number) {
 }
 /** Private platform credentials stay on the application server. No browser or AI. */
 export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
+  readonly objectFenceCapabilities={conditionalPutAtOrigin:true,stableObjectIdentity:true} as const;
   protected acceptsKey(key:string) { return safeKey(key); }
   async read(key:string) {
     if(!this.acceptsKey(key))throw Error("invalid_ledger_storage_key");
@@ -53,6 +72,7 @@ export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
   }
   async compareAndPut(key:string,text:string,expectedEtag:string|null) {
     if(!this.acceptsKey(key)||Buffer.byteLength(text)>MAX_LOCAL_LEDGER_BYTES*3)throw Error("invalid_ledger_storage_write");
+    if(expectedEtag!==null&&!strongEtag(expectedEtag))throw Error("invalid_ledger_storage_etag");
     if(!ENV.forgeApiUrl||!ENV.forgeApiKey)throw Error("ledger_storage_not_configured");
     const presign=new URL("v1/storage/presign/put",ENV.forgeApiUrl.replace(/\/+$/,"")+"/");presign.searchParams.set("path",key);
     const p=await fetch(presign,{headers:{Authorization:`Bearer ${ENV.forgeApiKey}`},redirect:"error",cache:"no-store",signal:AbortSignal.timeout(15000)});
@@ -60,10 +80,12 @@ export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
     const data=await p.json() as {url?:string};if(!data.url)throw Error("ledger_storage_presign_missing");
     const conditional:Record<string,string>={"Content-Type":"application/json"};
     conditional[expectedEtag?"If-Match":"If-None-Match"]=expectedEtag??"*";
-    const r=await fetch(safePutUrl(data.url),{method:"PUT",headers:conditional,
+    const native=safeKey(key);
+    const r=await fetch(native?nativeLedgerCasPutUrl(data.url):safePutUrl(data.url),{method:"PUT",headers:conditional,
       body:text,redirect:"error",signal:AbortSignal.timeout(20000)});
     if(r.status===412||r.status===409)throw new LedgerConflict("concurrent_ledger_update");
     if(!r.ok)throw new LedgerStorageError(`ledger_storage_write_failed_${r.status}`,"object_put",r.status);
+    if(native&&(r.status!==200||!strongEtag(r.headers.get("etag"))))throw Error("native_rebind_object_fence_cas_ack_unconfirmed");
   }
 }
 
@@ -183,8 +205,15 @@ export async function saveLocalLedger(store:LocalLedgerBlobStore,p:ParsedLocalLe
     const previous=checkStored(JSON.parse(before.text),storeId,p.document.deviceId,p.document.businessDate,timeZone).stored;
     action=compareRevision(previous,p);
     if(action==="update"){
-      try{await store.compareAndPut(key,JSON.stringify(next),before.etag);}
-      catch(error){if(!(error instanceof LedgerConflict))throw error;}
+      // Keep the released nonce even when document/sequence advances. Dropping it
+      // could restore pre-fence bytes/ETag and permit an old in-flight PUT (ABA).
+      if(previous.serverFence)next.serverFence=previous.serverFence;
+      await store.compareAndPut(key,JSON.stringify(next),before.etag);
+    }else{
+      // A cached identical ledger is not permission to acknowledge while held.
+      // A no-op CAS proves this writer serialized before any subsequently held
+      // fence; a stale ETag must fail closed, even for identical submissions.
+      await store.compareAndPut(key,before.text,before.etag);
     }
   }
   // This fresh read is mandatory: accepted writes or queued operations are not receipts.
@@ -210,6 +239,14 @@ export async function readLocalEvidenceObservation(store:LocalLedgerBlobStore,st
  const actual=await store.read(ledgerStorageKey(storeId,deviceId,day));if(!actual)return null;
  const checked=checkStored(JSON.parse(actual.text),storeId,deviceId,day,timeZone);
  return checked.parsed.observations.find(o=>o.observationId===observationId)??null;
+}
+
+/** No-cache/strong ETag alone is never a freshness proof; the fence helper must
+ * obtain a CAS ACK and then read back its unique UUID and exact fenced bytes. */
+export function requireLocalLedgerObjectFenceCapabilities(store:LocalLedgerBlobStore) {
+ const c=store.objectFenceCapabilities;
+ if(c?.conditionalPutAtOrigin!==true||c.stableObjectIdentity!==true)
+   throw Error("native_rebind_object_fence_capability_unavailable");
 }
 
 async function validateProvisionalReference(store:LocalLedgerBlobStore,storeId:number,observation:LocalObservation,timeZone:string) {

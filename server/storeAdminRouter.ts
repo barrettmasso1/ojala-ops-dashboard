@@ -6,6 +6,7 @@ import {
   nativeHistoricalRebindPreviewInput, nativeHistoricalRebindCommitInput, requireNativeRebindAdministrator,
 } from "./nativeHistoricalZoneRebind";
 import { previewNativeHistoricalPhotoZoneRebind, commitNativeHistoricalPhotoZoneRebind } from "./nativeHistoricalZoneRebindDb";
+import { NativeLedgerFenceHoldError } from "./localCupLedgerObjectFence";
 import {
   getStoreHandoffZone, getStoreProfile, listStoreCredentials, listStoreDrafts, provisionStoreDraft,
   rotateStoreCredential, updateStoreProfile,
@@ -87,6 +88,7 @@ export const storeAdminRouter = router({
 });
 
 function nativeRebindRouteError(error: unknown) {
+  if (error instanceof NativeLedgerFenceHoldError) return new TRPCError({ code: "CONFLICT", message: `${error.blockerCode}; ledger cercado, conciliación necesaria; token ${error.fenceToken}` });
   const message = error instanceof Error ? error.message : "";
   if (message === "native_rebind_forbidden") return new TRPCError({ code: "FORBIDDEN", message: "Historical native repair is restricted to a Store1 administrator" });
   if (message.startsWith("native_rebind_") && !/unavailable|readback/.test(message)) return new TRPCError({ code: "CONFLICT", message });

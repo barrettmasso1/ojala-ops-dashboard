@@ -29,6 +29,20 @@ const COUNTER_PICKUP_KEY = `counter-pickups/v1/store-1/${DEVICE}/${DAY}.json`;
 const COMPARISON_KEY = `comparison-sources/v1/store-1/${DAY}.json`;
 const signedReadUrl = `https://${LOCAL_LEDGER_READ_HOST}/bucket/object.json?X-Amz-Algorithm=fixture&X-Amz-Signature=fixture`;
 
+function signedNativePutUrl() {
+  const url = new URL("https://fixture-bucket.s3.us-west-2.amazonaws.com/fixture/ledger.json");
+  url.searchParams.set("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+  url.searchParams.set("X-Amz-Credential", "FIXTURE/20261206/us-west-2/s3/aws4_request");
+  url.searchParams.set("X-Amz-SignedHeaders", "host");
+  url.searchParams.set("X-Amz-Date", "20261206T010000Z");
+  url.searchParams.set("X-Amz-Expires", "300");
+  url.searchParams.set("X-Amz-Signature", "a".repeat(64));
+  return url.toString();
+}
+// All groups, including pure in-memory writer tests, forbid real network I/O.
+beforeEach(() => vi.stubGlobal("fetch", vi.fn(() => { throw Error("unmocked_fetch_forbidden_fixture"); })));
+afterEach(() => vi.unstubAllGlobals());
+
 function observation(index = 1) {
   const sourceEventId = `1768940000.123456-cup${index}`;
   return {
@@ -113,7 +127,7 @@ class ScriptedBlobStore implements LocalLedgerBlobStore {
     this.calls.push({ type: "put", expectedEtag, text });
     if (expectedEtag === null && this.createError) throw this.createError;
     if (expectedEtag !== null && this.updateError) throw this.updateError;
-    if (expectedEtag !== null && this.current?.etag !== expectedEtag) throw new LedgerConflict("etag_conflict");
+    if ((this.current?.etag ?? null) !== expectedEtag) throw new LedgerConflict("etag_conflict");
     const document = this.writeDivergent && this.divergent ? this.divergent : { text, etag: `"etag-${this.calls.length}"` };
     this.current = document;
   }
@@ -223,7 +237,7 @@ describe("PlatformLocalLedgerStore read adapter", () => {
   });
 
   it("keeps a PUT 403 as an error", async () => {
-    const putUrl = "https://bucket.s3.amazonaws.com/object.json?X-Amz-Signature=fixture";
+    const putUrl = signedNativePutUrl();
     vi.mocked(fetch)
       .mockResolvedValueOnce(response(200, JSON.stringify({ url: putUrl }), { "content-type": "application/json" }))
       .mockResolvedValueOnce(response(403));
@@ -235,7 +249,7 @@ describe("PlatformLocalLedgerStore read adapter", () => {
   });
 
   it("keeps a PUT timeout as an error", async () => {
-    const putUrl = "https://bucket.s3.amazonaws.com/object.json?X-Amz-Signature=fixture";
+    const putUrl = signedNativePutUrl();
     vi.mocked(fetch)
       .mockResolvedValueOnce(response(200, JSON.stringify({ url: putUrl }), { "content-type": "application/json" }))
       .mockRejectedValueOnce(new Error("timeout"));
@@ -243,21 +257,35 @@ describe("PlatformLocalLedgerStore read adapter", () => {
   });
 
   it("keeps conditional PUT headers and exact signed S3 URL intact", async () => {
-    const putUrl = "https://bucket.s3.amazonaws.com/object.json?X-Amz-Signature=fixture";
-    vi.mocked(fetch)
-      .mockResolvedValueOnce(response(200, JSON.stringify({ url: putUrl }), { "content-type": "application/json" }))
-      .mockResolvedValueOnce(response(200));
+    const putUrl = signedNativePutUrl();
+    let current: BlobRead | null = null;
+    // Synthetic HTTP origin implements real conditional writes, not queued success.
+    const origin = async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).startsWith("https://forge.test/")) return response(200, JSON.stringify({ url: putUrl }));
+      expect(String(url)).toBe(putUrl);
+      expect(init?.method).toBe("PUT");
+      const headers = new Headers(init?.headers);
+      const expected = headers.get("If-Match");
+      if (expected === null ? headers.get("If-None-Match") !== "*" || current !== null : current?.etag !== expected) return response(412);
+      const text = String(init?.body);
+      current = { text, etag: `"${hashText(text)}"` };
+      return response(200, "", { etag: current.etag });
+    };
+    vi.mocked(fetch).mockImplementation(origin);
     await new PlatformLocalLedgerStore().compareAndPut(KEY, "ledger", null);
     expect(String(vi.mocked(fetch).mock.calls[1]?.[0])).toBe(putUrl);
     expect(vi.mocked(fetch).mock.calls[1]?.[1]).toMatchObject({ method: "PUT", redirect: "error" });
     expect(vi.mocked(fetch).mock.calls[1]?.[1]?.headers).toMatchObject({ "If-None-Match": "*" });
 
-    vi.mocked(fetch).mockReset();
-    vi.mocked(fetch)
-      .mockResolvedValueOnce(response(200, JSON.stringify({ url: putUrl }), { "content-type": "application/json" }))
-      .mockResolvedValueOnce(response(200));
-    await new PlatformLocalLedgerStore().compareAndPut(KEY, "ledger", '"old"');
-    expect(vi.mocked(fetch).mock.calls[1]?.[1]?.headers).toMatchObject({ "If-Match": '"old"' });
+    const before = { ...current! };
+    vi.mocked(fetch).mockClear();
+    await new PlatformLocalLedgerStore().compareAndPut(KEY, "ledger-v2", before.etag);
+    expect(vi.mocked(fetch).mock.calls[1]?.[1]?.headers).toMatchObject({ "If-Match": before.etag });
+    const after = { ...current! };
+    await expect(new PlatformLocalLedgerStore().compareAndPut(KEY, "stale", before.etag)).rejects.toBeInstanceOf(LedgerConflict);
+    await expect(new PlatformLocalLedgerStore().compareAndPut(KEY, "create-overwrite", null)).rejects.toBeInstanceOf(LedgerConflict);
+    expect(current).toEqual(after);
+    expect(current!.etag).toMatch(/^"[^"\s]+"$/);
   });
 });
 

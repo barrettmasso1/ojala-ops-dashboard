@@ -2,9 +2,12 @@ import { parseAutoCupSizes, automaticDescriptionView, summarizeCameraSizes } fro
 import { describeCameraCups, encodeCupReviewNotes, parseCupReviewNotes, preserveDescriptionsWithNote, validateCupDescriptions, type CupDescription } from "../shared/cupDescriptions";
 import { DEFERRED_SOURCE_PREFIX, MAX_DEFERRED_ANALYSIS_ATTEMPTS } from "./handoffDurableReceipt";
 import { NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX, isNativeLocalEvidenceSource } from "./nativeLocalEvidence";
-import { NATIVE_LOCAL_PROOF_MODEL, nativeAutomaticValidationView, parseNativeAutomaticValidationProof, type NativeAutomaticValidationProof } from "./nativeLocalEvidence";
+import { NATIVE_LOCAL_PROOF_MODEL, buildNativeAutomaticValidationProof, nativeAutomaticValidationView, parseNativeAutomaticValidationProof, type NativeAutomaticValidationProof } from "./nativeLocalEvidence";
 import { and, count, desc, eq, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { nativeRebindRowFingerprint, readNativeHistoricalZoneAudit } from "./nativeHistoricalZoneAudit";
+import { PlatformLocalLedgerStore } from "./localCupLedgerStorage";
+import { runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
+import { hashText } from "./localCupLedger";
 import { createHash, randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
@@ -2871,6 +2874,7 @@ export async function finalizeLocalCupEvidence(input: {
   imageSha256: string;
   proof: NativeAutomaticValidationProof;
   expectedRow: typeof frigateHandoffVisualEvents.$inferSelect;
+  timeZone: string;
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -2881,7 +2885,27 @@ export async function finalizeLocalCupEvidence(input: {
     throw new Error("native_evidence_proof_binding_mismatch");
   }
   const expectedFingerprint = nativeRebindRowFingerprint(input.expectedRow);
-  return db.transaction(async tx => {
+  // Every native finalization entry point comes through this function. A proof
+  // already read in JS is not authority: reserve the same object and reconstruct
+  // it from the pinned observation before taking the SQL lock. No nested fence.
+  const result = await runWithNativeLedgerObjectFence(new PlatformLocalLedgerStore(), {
+    storeId, deviceId: proof.deviceId, businessDate: proof.businessDate,
+    observationId: proof.observationId, eventId: input.id,
+    purpose: "native_evidence_finalize", timeZone: input.timeZone,
+    operationSha256: hashText(JSON.stringify([storeId, input.id, input.sourceDetail,
+      input.imageSha256, expectedFingerprint, proof])),
+  }, async handle => {
+  const reconstructed = buildNativeAutomaticValidationProof(handle.observation, input.expectedRow,
+    input.timeZone, new Date(proof.validatedAt));
+  const { ledgerVersionBinding: _priorBinding, historicalZoneRebindAudit: priorAudit, ...semanticProof } = proof;
+  const { historicalZoneRebindAudit: reconstructedAudit, ...reconstructedSemanticProof } = reconstructed;
+  // Legacy internal proofs may omit the optional server-owned SQL audit. Its
+  // omission cannot reject an otherwise exact CV proof, but a present divergent
+  // audit is never accepted. The locked row below remains the audit authority.
+  if (JSON.stringify(reconstructedSemanticProof) !== JSON.stringify(semanticProof)) throw Error("native_evidence_stale_ledger_proof");
+  if (priorAudit && JSON.stringify(priorAudit) !== JSON.stringify(reconstructedAudit)) throw Error("native_evidence_audit_conflict");
+  const fencedProof = parseNativeAutomaticValidationProof({ ...reconstructed, ledgerVersionBinding: handle.auditBinding });
+  const transactionRow = await db.transaction(async tx => {
     const where = and(eq(frigateHandoffVisualEvents.id, input.id), eq(frigateHandoffVisualEvents.storeId, storeId));
     const [current] = await tx.select().from(frigateHandoffVisualEvents).where(where).limit(1).for("update");
     if (!current) throw new Error("Handoff visual event was not found in this store");
@@ -2891,9 +2915,24 @@ export async function finalizeLocalCupEvidence(input: {
     // never arbitrary client metadata. Old proofs without audit remain valid.
     const audit = readNativeHistoricalZoneAudit(current);
     if (proof.historicalZoneRebindAudit && JSON.stringify(proof.historicalZoneRebindAudit) !== JSON.stringify(audit)) throw Error("native_evidence_audit_conflict");
-    const persistedProof = parseNativeAutomaticValidationProof({ ...proof, ...(audit ? { historicalZoneRebindAudit: audit } : {}) });
+    const persistedProof = parseNativeAutomaticValidationProof({ ...fencedProof, ...(audit ? { historicalZoneRebindAudit: audit } : {}) });
     const proofJson = JSON.stringify(persistedProof);
-    if (current.analysisAttempts === 1 && current.analysisModel === NATIVE_LOCAL_PROOF_MODEL && current.analysisEvidenceJson === proofJson) return current;
+    if (current.analysisAttempts === 1 && current.analysisModel === NATIVE_LOCAL_PROOF_MODEL
+        && ["approved_by_ai", "approved_by_manager", "discarded_by_manager"].includes(current.analysisStatus)) {
+      // A fresh fence has a fresh UUID; it must never replace the binding that
+      // authorized the already committed proof. Revalidate both the durable
+      // proof and current immutable row against the newly pinned observation.
+      const durable = parseNativeAutomaticValidationProof(JSON.parse(current.analysisEvidenceJson ?? "null"));
+      const currentProof = buildNativeAutomaticValidationProof(handle.observation, current,
+        input.timeZone, new Date(durable.validatedAt));
+      const semanticJson = (value: NativeAutomaticValidationProof) => {
+        const { ledgerVersionBinding: _binding, ...semantic } = value;
+        return JSON.stringify(semantic);
+      };
+      if (semanticJson(durable) === semanticJson(currentProof)
+          && semanticJson(durable) === semanticJson({ ...persistedProof, validatedAt: durable.validatedAt })) return current;
+      return null;
+    }
     if (current.analysisStatus !== "pending_review" || current.analysisAttempts !== 0 || current.reviewedAt !== null || current.reviewedByUserId !== null) return null;
     if ((current.analysisLeaseToken !== null && current.analysisLeaseToken !== "") || (current.analysisLeaseUntil && current.analysisLeaseUntil > new Date())) return null;
     // Includes original capture/image identity, snapshot, audit, descriptions,
@@ -2915,6 +2954,15 @@ export async function finalizeLocalCupEvidence(input: {
         || JSON.stringify(readNativeHistoricalZoneAudit(saved)) !== JSON.stringify(audit)) throw Error("native_evidence_finalization_readback_conflict");
     return saved;
   });
+  // Keep the object fenced through COMMIT acknowledgement and an independent
+  // SQL read. A rejected/uncertain SQL promise never releases the object.
+  const [committed] = await db.select().from(frigateHandoffVisualEvents).where(and(
+    eq(frigateHandoffVisualEvents.id, input.id), eq(frigateHandoffVisualEvents.storeId, storeId))).limit(1);
+  if (!committed || (transactionRow && nativeRebindRowFingerprint(committed) !== nativeRebindRowFingerprint(transactionRow)))
+    throw Error("native_evidence_post_commit_readback_conflict");
+  return { rowFingerprint: nativeRebindRowFingerprint(committed), row: transactionRow };
+  });
+  return result.row ? { ...result.row, nativeObjectFence: result.objectFence, nativeSqlOutcome: result.sqlOutcome } : null;
 }
 
 /** Binds an unconfigured pending event to a real zone exactly once. */

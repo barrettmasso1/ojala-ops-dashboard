@@ -14,3 +14,10 @@ export function parseNativeHistoricalRepairIds(value: string): number[] {
   if (ids.length > MAX_NATIVE_HISTORICAL_REPAIR_IDS) throw new Error(`Revisa como máximo ${MAX_NATIVE_HISTORICAL_REPAIR_IDS} IDs por operación.`);
   return ids;
 }
+
+/** Never continue a batch on a SQL success whose object release is uncertain. */
+export function nativeHistoricalRepairMayContinue(result: {
+  sqlOutcome?: string; objectFence?: { state?: string };
+}): boolean {
+  return result.sqlOutcome === "committed_readback_confirmed" && result.objectFence?.state === "released";
+}

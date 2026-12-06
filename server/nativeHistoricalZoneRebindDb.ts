@@ -1,7 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import { frigateCameraZones, frigateHandoffVisualEvents } from "../drizzle/schema";
 import { getDb } from "./db";
-import { PlatformLocalLedgerStore, readLocalEvidenceObservation } from "./localCupLedgerStorage";
+import { PlatformLocalLedgerStore, readLocalEvidenceObservation, requireLocalLedgerObjectFenceCapabilities } from "./localCupLedgerStorage";
+import { hashText } from "./localCupLedger";
+import { runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
 import { nativeEvidenceReceipt } from "./nativeLocalEvidence";
 import { NATIVE_HISTORICAL_REBIND_PROTOCOL, nativeRebindPreservedStateFingerprint, nativeRebindRowFingerprint, readNativeHistoricalZoneAudit } from "./nativeHistoricalZoneAudit";
 import {
@@ -27,6 +29,11 @@ function blockerCode(error: unknown) {
 }
 export async function previewNativeHistoricalPhotoZoneRebind(actor: Actor, input: { deviceId: string; eventIds: number[] }, timeZone: string) {
   requireNativeRebindAdministrator(actor);
+  const ledgerStore=new PlatformLocalLedgerStore();
+  try { requireLocalLedgerObjectFenceCapabilities(ledgerStore); }
+  catch { return {protocol:NATIVE_HISTORICAL_REBIND_PROTOCOL,storeId:actor.storeId,
+    items:input.eventIds.map(eventId=>({eventId,status:"blocked" as const,
+      blockerCode:"native_rebind_object_fence_capability_unavailable",commitInput:null,target:undefined}))}; }
   const db = await getDb(); if (!db) throw Error("native_rebind_database_unavailable");
   const [zone] = await db.select().from(frigateCameraZones).where(activeZoneWhere(actor.storeId)).limit(1);
   const items = [];
@@ -36,7 +43,7 @@ export async function previewNativeHistoricalPhotoZoneRebind(actor: Actor, input
       if (!row) throw Error("native_rebind_row_unavailable");
       if (!zone) throw Error("native_rebind_active_zone_required");
       const observationId = nativeRebindObservationId(row);
-      const observation = await readLocalEvidenceObservation(new PlatformLocalLedgerStore(), actor.storeId, input.deviceId,
+      const observation = await readLocalEvidenceObservation(ledgerStore, actor.storeId, input.deviceId,
         row.businessDate, observationId, timeZone);
       const plan = planNativeHistoricalZoneRebind({ row, zone, observation, deviceId: input.deviceId, timeZone, now: new Date() });
       items.push({ eventId, status: plan.status, originalSnapshot: {
@@ -51,12 +58,18 @@ export async function previewNativeHistoricalPhotoZoneRebind(actor: Actor, input
 
 export async function commitNativeHistoricalPhotoZoneRebind(actor: Actor, input: NativeHistoricalRebindCommitInput, timeZone: string) {
   requireNativeRebindAdministrator(actor);
+  const store=new PlatformLocalLedgerStore();
+  requireLocalLedgerObjectFenceCapabilities(store); // Fail closed BEFORE DB/object access.
   const db = await getDb(); if (!db) throw Error("native_rebind_database_unavailable");
-  // Authoritative ledger reread on EVERY commit/retry. Never accept a preview
-  // proof or a caller-built observation. Object storage remains read-only.
-  const observation = await readLocalEvidenceObservation(new PlatformLocalLedgerStore(), actor.storeId, input.deviceId,
-    input.businessDate, input.observationId, timeZone);
-  return db.transaction(async tx => {
+  // A fresh UUID CAS changes the SAME ledger object before eligibility is read.
+  // All native ledger saves reject held metadata; old in-flight If-Match PUTs
+  // cannot apply over fenced bytes. No lease, stealing or automatic crash release.
+  return runWithNativeLedgerObjectFence(store,{storeId:actor.storeId,deviceId:input.deviceId,
+    businessDate:input.businessDate,observationId:input.observationId,eventId:input.eventId,timeZone,
+    operationSha256:hashText(JSON.stringify([actor.storeId,actor.id,input.eventId,input.deviceId,input.businessDate,
+      input.observationId,input.expectedRowFingerprint,input.expectedActiveZoneFingerprint,input.expectedActiveZoneVersion]))},async handle=>{
+  const observation=handle.observation;
+  const result=await db.transaction(async tx => {
     // Lock configured target FIRST, then original row. Existing zone-save and
     // native finalize UPDATEs serialize on these same InnoDB records. Exact
     // full-row fingerprint compare occurs while holding FOR UPDATE locks.
@@ -73,7 +86,7 @@ export async function commitNativeHistoricalPhotoZoneRebind(actor: Actor, input:
       protocol: NATIVE_HISTORICAL_REBIND_PROTOCOL, disposition: "already_repaired" as const, eventId: row.id,
       rowFingerprint: plan.rowFingerprint, target: plan.target, receipt: plan.receipt, audit: plan.audit,
     };
-    const audit = appendNativeHistoricalZoneAudit(plan, row, actor.id, now);
+    const audit = appendNativeHistoricalZoneAudit(plan, row, actor.id, now,handle.auditBinding);
     const analysisEvidenceJson = JSON.stringify({ historicalZoneRebindAudit: audit });
     if (Buffer.byteLength(analysisEvidenceJson, "utf8") > 60000) throw Error("native_rebind_audit_capacity");
     const [changed] = await tx.update(frigateHandoffVisualEvents).set({
@@ -94,5 +107,14 @@ export async function commitNativeHistoricalPhotoZoneRebind(actor: Actor, input:
     if (!receipt) throw Error("native_rebind_readback_receipt_required");
     return { protocol: NATIVE_HISTORICAL_REBIND_PROTOCOL, disposition: "rebound" as const,
       eventId: saved.id, rowFingerprint: nativeRebindRowFingerprint(saved), target: plan.target, receipt, audit: savedAudit };
+  });
+  // The callback read is not a COMMIT ACK. Hold the object through the resolved
+  // transaction promise AND this post-commit readback. Any uncertainty keeps hold.
+  const [committed]=await db.select().from(frigateHandoffVisualEvents).where(eventWhere(input.eventId,actor.storeId)).limit(1);
+  if(!committed||nativeRebindRowFingerprint(committed)!==result.rowFingerprint)
+    throw Error("native_rebind_post_commit_readback_mismatch");
+  const receipt=nativeEvidenceReceipt(committed,observation,actor.storeId);
+  if(!receipt||JSON.stringify(receipt)!==JSON.stringify(result.receipt))throw Error("native_rebind_post_commit_receipt_mismatch");
+  return result;
   });
 }

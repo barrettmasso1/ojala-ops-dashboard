@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
-import { parseNativeHistoricalRepairIds } from "@/lib/nativeHistoricalRepairPresentation";
+import { parseNativeHistoricalRepairIds, nativeHistoricalRepairMayContinue } from "@/lib/nativeHistoricalRepairPresentation";
 import { trpc } from "@/lib/trpc";
 
 /** Administrator-only parent. Preview first; every commit uses its exact server-issued state. */
@@ -10,7 +10,7 @@ export function NativeHistoricalRepairPanel() {
   const commit = trpc.storeAdmin.commitNativeHistoricalPhotoZoneRebind.useMutation();
   const [idsText, setIdsText] = useState("");
   const [prepared, setPrepared] = useState<NonNullable<typeof preview.data> | null>(null);
-  const [results, setResults] = useState<Array<{ eventId: number; disposition: string }>>([]);
+  const [results, setResults] = useState<Array<{ eventId: number; disposition: string; sqlConfirmed: boolean; fenceReleased: boolean; fenceToken?: string }>>([]);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const busy = running || preview.isPending || commit.isPending;
@@ -38,7 +38,13 @@ export function NativeHistoricalRepairPanel() {
       for (const item of eligible) {
         if (!item.commitInput) continue;
         const result = await commit.mutateAsync(item.commitInput);
-        setResults(previous => [...previous, { eventId: result.eventId, disposition: result.disposition }]);
+        const fenceReleased = nativeHistoricalRepairMayContinue(result);
+        const sqlConfirmed = result.sqlOutcome === "committed_readback_confirmed";
+        setResults(previous => [...previous, { eventId: result.eventId, disposition: result.disposition, sqlConfirmed, fenceReleased, fenceToken: result.objectFence?.fenceToken }]);
+        if (!fenceReleased) {
+          setError(`${sqlConfirmed ? "La escritura SQL está confirmada, pero la liberación del ledger no está confirmada." : "La respuesta no confirma el resultado SQL y la liberación del ledger."} Lote detenido. Token: ${result.objectFence?.fenceToken ?? "no disponible"}. Requiere conciliación; no repitas la reparación ni liberes el objeto automáticamente.`);
+          break;
+        }
       }
     } catch (issue) {
       setError(`${issue instanceof Error ? issue.message : "Respuesta no confirmada"}. La operación se detuvo. Vuelve a preparar la revisión para conciliar las filas; no reenvíes a ciegas.`);
@@ -64,6 +70,6 @@ export function NativeHistoricalRepairPanel() {
       <td className="p-2">{item.status === "eligible" ? "Elegible: originales y configuración coinciden" : item.status === "already_repaired" ? "Vínculo ya reparado; no se repite" : `Bloqueado: ${item.blockerCode ?? "No verificable"}`}</td>
       <td className="p-2">{item.target ? `Versión ${item.target.geometryVersion} · ${item.target.normalizedSha256}` : "No verificable"}</td>
     </tr>)}</tbody></table></div>}
-    {results.length > 0 && <ul className="space-y-2 text-sm" aria-label="Lectura confirmada de reparaciones">{results.map(result => <li key={result.eventId}>ID {result.eventId}: {result.disposition === "rebound" ? "vínculo reparado y leído de vuelta" : "ya reparado; sin duplicar"}. La validación nativa es un paso separado.</li>)}</ul>}
+    {results.length > 0 && <ul className="space-y-2 text-sm" aria-label="Resultados de reparaciones">{results.map(result => <li key={result.eventId}>ID {result.eventId}: {result.sqlConfirmed ? result.disposition === "rebound" ? "vínculo reparado y leído de vuelta" : "ya reparado; sin duplicar" : "resultado SQL no confirmado"}. {result.fenceReleased ? "Reserva del ledger liberada." : `Reserva del ledger no confirmada como liberada; conciliación necesaria. Token: ${result.fenceToken ?? "no disponible"}.`} La validación nativa es un paso separado.</li>)}</ul>}
   </section>;
 }

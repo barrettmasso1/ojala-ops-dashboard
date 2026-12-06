@@ -2121,7 +2121,30 @@ describe("native local photo API without browser or cloud analysis",()=>{
   dbMocks.getActiveHandoffCameraZone.mockResolvedValue(visualZone);dbMocks.reserveHandoffVisualEvent.mockResolvedValue({event:{...f.row,imageKey:null},created:true});
   dbMocks.attachHandoffVisualImage.mockResolvedValue(f.row);dbMocks.getHandoffVisualEventById.mockResolvedValue(f.row);dbMocks.getHandoffVisualEventByCapture.mockResolvedValue(f.row);dbMocks.finalizeLocalCupEvidence.mockImplementation(async ({proof}: {proof: unknown})=>({...f.row,analysisStatus:"approved_by_ai",analysisModel:"ojala_local_cv_proof_v1",analysisEvidenceJson:JSON.stringify(proof),analysisAttempts:1}));storageMocks.storagePut.mockResolvedValue({key:"private.jpg",url:"private"});
  });
- it("publishes explicit capability without credentials",async()=>expect(await appRouter.createCaller(createContext(null)).frigate.localEvidenceCapabilities()).toMatchObject({externalAiRequired:false,browserRequired:false,scopedByCredential:true,credentialScoped:true,requiresPersistedLocalObservation:true,automaticValidationProtocol:"ojala_local_automatic_validation_v1",analysisModel:"ojala_local_cv_proof_v1",finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,persistedReadbackRequired:true,createsPhysicalCounts:false}));
+ it("publishes explicit capability without credentials",async()=>expect(await appRouter.createCaller(createContext(null)).frigate.localEvidenceCapabilities()).toMatchObject({externalAiRequired:false,browserRequired:false,scopedByCredential:true,credentialScoped:true,requiresPersistedLocalObservation:true,automaticValidationProtocol:"ojala_local_automatic_validation_v1",objectFenceProtocol:"ojala_local_ledger_object_fence_v1",finalizationObjectFenceRequired:true,analysisModel:"ojala_local_cv_proof_v1",finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,persistedReadbackRequired:true,createsPhysicalCounts:false}));
+ it.each(["submit", "finalize"] as const)("reports uncertain %s fence with its controlled token and no second SQL", async mode=>{
+  const {NativeLedgerFenceHoldError}=await import("./localCupLedgerObjectFence");
+  const f=sample(),token="00000000-0000-4000-8000-000000000123";
+  dbMocks.finalizeLocalCupEvidence.mockRejectedValueOnce(new NativeLedgerFenceHoldError("native_rebind_sql_outcome_unconfirmed_fenced",token));
+  const caller=appRouter.createCaller(createContext(null));
+  const operation=mode==="submit"?caller.frigate.submitLocalCupEvidence(f.input):caller.frigate.finalizeLocalCupEvidence({apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId});
+  await expect(operation).rejects.toMatchObject({code:"CONFLICT",message:expect.stringContaining(token)});
+  expect(dbMocks.finalizeLocalCupEvidence).toHaveBeenCalledTimes(1);
+  expect(dbMocks.upsertFrigateCupCount).not.toHaveBeenCalled();
+ });
+ it.each(["submit", "finalize"] as const)("reports confirmed %s SQL with a retained object fence without calling SQL twice", async mode=>{
+  const f=sample();const token="00000000-0000-4000-8000-000000000123";
+  dbMocks.finalizeLocalCupEvidence.mockImplementation(async ({proof}: {proof: unknown})=>({...f.row,
+   analysisStatus:"approved_by_ai",analysisModel:"ojala_local_cv_proof_v1",analysisEvidenceJson:JSON.stringify(proof),analysisAttempts:1,
+   nativeObjectFence:{state:"committed_but_fenced",fenceToken:token,blockerCode:"native_rebind_fence_release_deferred",releaseOutcome:"unconfirmed"},nativeSqlOutcome:"committed_readback_confirmed"}));
+  const caller=appRouter.createCaller(createContext(null));
+  const result=mode==="submit"?await caller.frigate.submitLocalCupEvidence(f.input):await caller.frigate.finalizeLocalCupEvidence({apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId});
+  expect(result).toMatchObject({success:true,sqlOutcome:"committed_readback_confirmed",retryable:false,
+   objectFence:{state:"committed_but_fenced",fenceToken:token},receipt:{persisted:true,automaticValidation:{status:"verified"}}});
+  expect(dbMocks.finalizeLocalCupEvidence).toHaveBeenCalledTimes(1);
+  expect(dbMocks.finalizeLocalCupEvidence).toHaveBeenCalledWith(expect.objectContaining({timeZone:storeOne.timezone}));
+  expect(dbMocks.upsertFrigateCupCount).not.toHaveBeenCalled();
+ });
  it("stores and confirms original photo without calling cloud vision",async()=>{const f=sample();const r=await appRouter.createCaller(createContext(null)).frigate.submitLocalCupEvidence(f.input);expect(r.receipt).toMatchObject({persisted:true,storeId:1,externalAiInvoked:false,physicalDeliveryCountCreated:false,automaticValidation:{protocol:"ojala_local_automatic_validation_v1",status:"verified",requiredHumanAction:false,observationId:f.observation.observationId,imageSha256:f.observation.sameFrameEvidence.imageSha256,externalAiInvoked:false,method:"persisted_local_cv_proof",analysisModel:"ojala_local_cv_proof_v1"}});expect(dbMocks.finalizeLocalCupEvidence).toHaveBeenCalledWith(expect.objectContaining({sourceDetail:`native_local_cv_only_v1:${f.observation.observationId}`,imageSha256:f.observation.sameFrameEvidence.imageSha256,proof:expect.objectContaining({protocol:"ojala_local_automatic_validation_v1",analysisStatus:"approved_by_ai",generativeAiUsed:false})}));expect(handoffVisualMocks.analyzeHandoffVisualImage).not.toHaveBeenCalled();expect(dbMocks.upsertFrigateCupCount).not.toHaveBeenCalled();expect(dbMocks.reserveHandoffVisualEvent).toHaveBeenCalledWith(expect.objectContaining({sourceDetail:`native_local_cv_only_v1:${f.observation.observationId}`}));});
  it("acknowledges the stored photo while exposing a blocked zone instead of retrying upload",async()=>{
   const f=sample();const wrongZone={...visualZone,polygonJson:JSON.stringify([{x:.2,y:.2},{x:.8,y:.2},{x:.8,y:.9}])};

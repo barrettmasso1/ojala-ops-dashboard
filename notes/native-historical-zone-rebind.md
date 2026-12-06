@@ -1,84 +1,59 @@
-# Native historical photo zone-snapshot rebind
+# Reparación histórica nativa con reserva CAS del ledger
 
-This narrowly scoped repair changes an already-bound native photo's **server zone snapshot**, not its original capture or validation decision. It is available only through an authenticated `adminProcedure` session whose `ctx.user.storeId` is **1**. Administrator attribution comes from `ctx.user.id`. There is no machine-credential repair endpoint, caller-selected tenant, polygon, proof, image upload, or approval.
+La reparación cambia únicamente el snapshot de zona del servidor y su auditoría. No modifica la fotografía, el JSON original de captura, la normalización, la revisión humana, las ventas ni los conteos. Requiere una sesión administrativa real de Store1; tienda y administrador se derivan en servidor. No existe endpoint de reparación con credencial de máquina ni polígono, prueba o rol aportados por cliente.
 
-## API
+## Vista previa y ejecución
 
-`storeAdmin.previewNativeHistoricalPhotoZoneRebind` is a read-only mutation accepting:
+`storeAdmin.previewNativeHistoricalPhotoZoneRebind` es una mutación de solo lectura con `{deviceId,eventIds}`: entre 1 y 25 IDs persistidos distintos. Deriva día y observación de cada fila y compara originales con la zona activa. Devuelve `eligible`, `already_repaired` o `blocked`, y `commitInput` solamente cuando es elegible. Una fila que ya usa la geometría activa no necesariamente posee auditoría de reparación ni validación automática.
 
-```json
-{"deviceId":"<original ledger device UUID>","eventIds":[1200013,1200021,1230003]}
-```
+`storeAdmin.commitNativeHistoricalPhotoZoneRebind` recibe literalmente el `commitInput`: eventId, deviceId, businessDate, observationId, expectedRowFingerprint, expectedActiveZoneFingerprint y expectedActiveZoneVersion. No se infiere un lote diario de fotografías ni se fuerzan decisiones para superar controles.
 
-The list must contain 1–25 distinct positive IDs. For each tenant-scoped raw event row, the server derives the observation ID from the exact `native_local_cv_only_v1:<observationId>` source and derives the business date from the row. It rereads that observation through `PlatformLocalLedgerStore` and validates it against the configured active handoff zone. Response:
+El fingerprint del evento abarca todas sus columnas crudas: originales, imagen, source, snapshot, recepción/captura, revisiones, análisis, retries y leases. El fingerprint de zona abarca geometría exacta, versión, identidad y timestamps. Son expectativas de comparación, no autorización ni sustitutos de la prueba original.
 
-```text
-{ protocol: "ojala_native_historical_zone_rebind_v1", storeId: 1,
-  items: [
-    { eventId, status: "eligible" | "already_repaired",
-      originalSnapshot: { zoneId, geometryVersion, normalizedSha256 },
-      target: { zoneId, geometryVersion, normalizedSha256, fingerprint, points },
-      commitInput: <eligible only; otherwise null>, receipt, audit },
-    { eventId, status: "blocked", blockerCode }
-  ] }
-```
+## Protección del objeto y SQL
 
-`already_repaired` means the stored snapshot already exactly equals the configured target; it does not claim a historical repair audit exists or that the photo is finalized. Blockers are stable server-owned codes, not raw database/storage errors or original metadata.
+La revisión de concurrencia de e17139f4 demostró una carrera: otra publicación legítima del ledger podía excluir una observación después del GET y antes del commit SQL. Los locks de SQL y un recheck de ETag solos no protegían esa elegibilidad.
 
-`storeAdmin.commitNativeHistoricalPhotoZoneRebind` accepts an eligible item's `commitInput` verbatim:
+El nuevo protocolo `ojala_local_ledger_object_fence_v1` reserva **el mismo objeto** de ledger. El servidor valida envelope y documento, genera un UUID nuevo sin vencimiento, y publica metadata estricta `serverFence.state=held` mediante PUT S3 directo con `If-Match` del ETag observado. Exige ACK HTTP200 con ETag fuerte y lectura exacta de los bytes y UUID recién publicados. Un GET de CDN anterior no pudo contener ese UUID y nunca autoriza SQL. Una respuesta perdida, caché antigua o resultado incierto no autoriza la transacción.
 
-```text
-{ eventId, deviceId, businessDate, observationId,
-  expectedRowFingerprint, expectedActiveZoneFingerprint,
-  expectedActiveZoneVersion }
-```
+Todos los writers nativos identificados usan `saveLocalLedger`. Rechazan un hold y conservan el marker `released` en futuras revisiones. Un PUT anterior ya despachado pierde CAS frente al ETag fenced. El envío idéntico también comprueba CAS antes de emitir recibo: una CDN antigua no puede confirmar indebidamente el ledger. Los parsers legacy estrictos rechazan la metadata nueva; los writers compatibles deben estar desplegados antes de reparar. Otros namespaces no son este ledger.
 
-The row fingerprint covers **every raw event schema column**, including original metadata strings, zone snapshot strings, source, capture/storage timestamps, image identity, analysis/retry/lease state, both human review markers, and unprojected description/review JSON. The active-zone fingerprint covers its exact stored geometry, version, tenant/camera/zone/active state and timestamps. Hashes are expectations for CAS, not substitutes for authentication or proof.
+Bajo la reserva, el reparador usa solamente la observación fijada. La transacción bloquea primero la zona activa, luego la fila Store1/evento con `FOR UPDATE`. Revalida originales, elegibilidad y fingerprints, actualiza snapshot y auditoría, y comprueba la fila cruda. Mantiene la reserva hasta que la promesa transaccional confirme COMMIT y una lectura SQL posterior confirme fila y recibo.
 
-Successful commit returns:
+Solo entonces libera con CAS del ETag y UUID propietarios, conservando un marker `released` único y permanente. No vuelve a los bytes anteriores, para evitar ABA y la aceptación de PUTs antiguos. No hay leases, expiración, robo de reserva, release en catch/finally ni reintento automático de SQL.
 
-```text
-{ protocol, disposition: "rebound" | "already_repaired", eventId,
-  rowFingerprint, target, receipt, audit }
-```
+No es una transacción distribuida MySQL/S3. El protocolo serializa writers cooperantes; no acredita políticas de bucket, Object Lock, ni protección contra writes, borrados o restauraciones externas. La firma/destino S3 se valida antes de cada PUT; la documentación y los fixtures no equivalen a un CAS real ya ejecutado.
 
-The native receipt retains exact original event/observation/source/image/capture identity and remains `pending_review`, attempts zero. Rebinding **does not finalize**. Any later finalization uses the existing separately credential-authenticated native proof endpoint and must independently pass its guards. No generative model is invoked and no physical deliveries, counts, sales, inventory or revenue are created.
+## Desenlaces e interfaz
 
-## Fail-closed eligibility and atomicity
+El resultado conserva `disposition: rebound | already_repaired` y agrega `sqlOutcome: committed_readback_confirmed` y `objectFence`.
 
-The row must be native, already bound to a valid snapshot, JPEG-backed, `pending_review`, attempts **0**, with both human review markers **null**, no live analysis lease, and no nonempty lease token (including whitespace or expired-owner tokens). Existing human notes/description annotations are preserved and included in CAS, never interpreted as repair permission. Other existing analysis evidence is rejected rather than overwritten.
+- `objectFence.state=released`: SQL y liberación leídos de vuelta; el lote puede continuar.
+- `objectFence.state=committed_but_fenced`: SQL confirmado, liberación no confirmada. Incluye fenceToken y blockerCode. La interfaz conserva el éxito SQL y detiene el lote; no vuelve a ejecutar ni ofrece liberar automáticamente.
+- Adquisición o SQL inciertos: error controlado con token de reserva. Puede existir un hold o un PUT tardío que lo instale. No se asume cancelación por timeout. La conciliación requiere evidencia del desenlace; no basta esperar una lease.
 
-Original normalization proof is revalidated from the persisted capture audit: original sidecar bytes/hash, original canonical zone bytes/hash and meaning, dimensions, image/event/capture identity, and unchanged original polygon. The normalized **original** capture polygon must equal the independently configured active target. The existing `buildNativeAutomaticValidationProof` checks are reused against a candidate snapshot **only in memory**. Nothing changes capture JSON to manufacture agreement.
+Una vista previa nueva puede comprobar estado, pero no roba ni libera holds. Si la liberación fue confirmada, un replay exacto devuelve `already_repaired` sin otra escritura SQL. Si el hold sigue incierto, no se permite repetir.
 
-Every commit/retry rereads the authoritative ledger before entering a database transaction. The transaction locks the active zone **first**, then the tenant/event row with `SELECT ... FOR UPDATE`, compares exact preview fingerprints, rechecks proof/eligibility, updates snapshot plus audit, and reads back the same raw row. The row and active-zone locks remain held through audit and readback. Zone-save/review/finalizer writes serialize on the same InnoDB records. Missing rows, missing zones, stale expectations, bad proof, failed write or exact-readback mismatch reject; transactional errors roll back snapshot and audit together.
+## Originales y auditoría
 
-Only `zoneId`, `zoneGeometryVersion`, `zoneGeometryJson`, and the dedicated `analysisEvidenceJson` audit bookkeeping change. `updatedAt` is explicitly set to its original value to suppress MySQL's automatic timestamp change. Capture metadata/normalization audit, source detail, image key/hash/MIME, original timestamps, native receipt identity, all human fields, analysis decisions/attempts, analysis reason/model/signals, leases/retries/errors and every count stay unchanged.
+Se exige fila nativa JPEG ya vinculada, `pending_review`, attempts0, ambas revisiones humanas null, sin lease activo ni token no vacío. Notas y descripciones se preservan, no autorizan reparar. Otro analysisEvidenceJson no se sustituye.
 
-A lost-response retry returns `already_repaired` without another write only when the audit's last operation matches the original row fingerprint and active-zone fingerprint and all preserved state, including `updatedAt`, is still exact. A new preview of an already-targeted row is read-only. A later human decision or analysis attempt blocks rebind, including retries; it must not be reset to make a retry succeed. The owner interface should reconcile uncertainty with a fresh preview/readback, not blindly retry.
+Se revalida la normalización desde bytes/hashes originales de sidecar y zona, significado, dimensiones, imagen, evento y captura. El polígono original normalizado debe coincidir con la zona activa configurada independientemente. No se reconstruyen originales para fabricar coincidencia.
 
-## Durable audit without a migration
+Solo cambian zoneId, zoneGeometryVersion, zoneGeometryJson y la auditoría dedicada analysisEvidenceJson. updatedAt se fija al valor original. Identidad, MIME/key/hash de foto, JSON original, procedencia, timestamps, decisiones, motivos, señales, retries/leases y conteos se preservan.
 
-There is **no semantically suitable existing audit table**: `submissionHistoryEntries` is restricted to opening/closing/inventory and its existing replacement paths can delete entries. Reusing it would mislabel operational submissions and risk audit loss. No schema migration or original metadata/source change is introduced.
+La auditoría estricta `historicalZoneRebindAudit` reside en la fila existente, sin migración. Sus entradas ligan administrador, momento, fingerprints, snapshots before/after y `ledgerVersionBinding`: sequence, documentSha256, recordRevision, payloadSha256, observationId, ETags, UUID y operationSha256. Las auditorías históricas sin binding opcional siguen válidas. No se reutilizan tablas de cierres o inventario como auditoría.
 
-While attempts are zero, `analysisEvidenceJson` contains exactly:
+## Finalización nativa independiente
 
-```text
-{ historicalZoneRebindAudit: {
-    protocol, eventId, storeId: 1, deviceId, businessDate, observationId,
-    sourceEventId, imageSha256, immutableFingerprint,
-    entries: [{ administratorUserId, reboundAt, expectedRowFingerprint,
-      preservedStateFingerprint, activeZoneFingerprint,
-      before: { zoneId, geometryVersion, geometryJson, normalizedSha256 },
-      after:  { zoneId, geometryVersion, geometryJson, normalizedSha256 } }]
-} }
-```
+Reparar no aprueba. Toda invocación de `db.finalizeLocalCupEvidence`, tanto desde submit como desde finalize, adquiere su propia reserva antes de SQL. No confía en el proof anterior guardado en JS: reconstruye desde la observación fijada y compara contenido semántico. Una exclusión o cambio de prueba entre la lectura del router y el fence rechaza la aprobación.
 
-Audit schema and pending envelope are strict. Geometry hashes are recomputed, capture identity and immutable fingerprint are bound to the row, and successive entries must be continuous. Audit is bounded to 25 entries/60 KB; exhaustion blocks rather than discarding history. The immutable fingerprint excludes review/analysis/snapshot state so the audit remains valid after genuine later decisions, but includes capture metadata, capture/receipt timestamps and native image/source/event identity.
+El finalizador conserva locks, fingerprint completo, revisiones y auditoría histórica. Su proof nuevo contiene binding estricto de versión del ledger. Mantiene la reserva hasta COMMIT y lectura SQL posterior. Un release incierto devuelve fila confirmada y nativeObjectFence; el router publica el recibo confirmado, informa objectFence y marca retryable=false. No hay fence anidado ni doble SQL.
 
-Native proof schema gains exactly one **optional, strict** `historicalZoneRebindAudit` property; old proofs remain unchanged and valid. The existing native finalizer now receives the exact server-reread source row, locks/rereads it, compares the full raw-state fingerprint (snapshot/audit/lease/review included), validates and merges the stored audit into its server-built proof, then reads back before releasing the lock. A stale proof cannot finalize after repair, review, image or bookkeeping changes. Existing native receipts expose the validated audit both while pending and after automatic or terminal manager decisions. Existing manager-review writes do not touch analysis evidence. The audit is not a standalone tamper-proof audit service; it depends on application/database access controls and existing durable event-row storage.
+Los procesos de una versión anterior ya in-flight no adquieren mágicamente el nuevo protocolo. Antes de una operación real se debe comprobar el despliegue compatible y conciliar/drenar consumidores antiguos por mecanismos documentados. No se atribuye al cambio de código revocación retroactiva de instrucciones SQL en ejecución.
 
-## Verification and execution boundaries
+## Verificación real pendiente
 
-Synthetic focal tests cover preview/no writes, exact field preservation, attributable audit, idempotence, stale row/zone, tenant/identity mismatch, original normalization/geometry mismatch, reviews/attempts/leases, rollback/readback, durable audit through existing native finalization and terminal receipts, strict schemas, and no upload or generative AI. MySQL and ledger/storage services are mocked; transaction serialization is verified at code/adapter-contract level, not by a live database concurrency experiment.
+Los fixtures prueban intercalados, CAS, UUID/CDN, timeout/crash sin expiración, SQL incierto, release incierto, preservación y replay. No crean objetos, fotografías ni filas de prueba en producción.
 
-Development of this feature does not imply any historical photo was repaired. Genuine admin authentication, configured-zone readback, real original ledger proof and live transaction/readback are still required before execution. No database, network, publication, Git commit or deployment was performed by the server implementation task.
+La zona Store1 versión2 guardada por el usuario se verificó por SELECT el 2026-12-06; no se guardó otra vez. Las tres filas 1200013/1200021/1230003 estaban intactas y pendientes. El desarrollo no implica reparación ejecutada. Para operar se exige auth.me administrativo Store1 real, vista previa actual, primera fotografía, readback completo de originales/revisiones, y únicamente después continuar. La recepción, aprobación de una imagen y clasificación provisional no son conteos físicos únicos ni ventas.

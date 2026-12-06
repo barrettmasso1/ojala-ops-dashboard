@@ -8,7 +8,7 @@ import { buildNativeAutomaticValidationProof, nativeEvidenceReceipt, requireEvid
 import {
   historicalZoneRebindAuditSchema, nativeRebindImmutableFingerprint, nativeRebindPreservedStateFingerprint,
   nativeRebindRowFingerprint, nativeRebindZoneFingerprint, nativeZoneSnapshot, readNativeHistoricalZoneAudit,
-  type HistoricalZoneRebindAudit,
+  type HistoricalZoneRebindAudit, type NativeRebindLedgerBinding,
 } from "./nativeHistoricalZoneAudit";
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
@@ -82,14 +82,15 @@ export function planNativeHistoricalZoneRebind(input: {
     commitInput: { eventId: row.id, deviceId: input.deviceId, businessDate: row.businessDate, observationId,
       expectedRowFingerprint: rowFingerprint, expectedActiveZoneFingerprint: target.fingerprint, expectedActiveZoneVersion: target.geometryVersion } };
 }
-export function appendNativeHistoricalZoneAudit(plan: ReturnType<typeof planNativeHistoricalZoneRebind>, row: FrigateHandoffVisualEvent, administratorUserId: number, now: Date): HistoricalZoneRebindAudit {
+export function appendNativeHistoricalZoneAudit(plan: ReturnType<typeof planNativeHistoricalZoneRebind>, row: FrigateHandoffVisualEvent, administratorUserId: number, now: Date, ledgerVersionBinding?:NativeRebindLedgerBinding): HistoricalZoneRebindAudit {
   return historicalZoneRebindAuditSchema.parse({
     ...(plan.audit ?? { protocol: "ojala_native_historical_zone_rebind_v1", eventId: row.id, storeId: 1,
       deviceId: plan.observation.deviceId, businessDate: row.businessDate, observationId: plan.observation.observationId,
       sourceEventId: row.cupEventId, imageSha256: row.imageSha256, immutableFingerprint: nativeRebindImmutableFingerprint(row) }),
     entries: [...(plan.audit?.entries ?? []), { administratorUserId, reboundAt: now.toISOString(),
       expectedRowFingerprint: plan.rowFingerprint, preservedStateFingerprint: nativeRebindPreservedStateFingerprint(row),
-      activeZoneFingerprint: plan.target.fingerprint, before: plan.originalSnapshot, after: nativeZoneSnapshot(plan.candidate) }],
+      activeZoneFingerprint: plan.target.fingerprint, before: plan.originalSnapshot, after: nativeZoneSnapshot(plan.candidate),
+      ...(ledgerVersionBinding?{ledgerVersionBinding}:{}) }],
   });
 }
 

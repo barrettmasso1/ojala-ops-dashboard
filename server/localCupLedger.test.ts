@@ -1,7 +1,11 @@
 import counterCalibration from "./counterSizeCalibration.json";
-import { describe,it,expect } from "vitest";
+import { afterEach,beforeEach,describe,it,expect,vi } from "vitest";
 import { hashText,parseLocalLedger,ledgerStorageKey,storedLedger,compareRevision,localLedgerReceipt,summarizeLocalLedger,possibleLocalRepeats,LOCAL_LEDGER_PROTOCOL } from "./localCupLedger";
 import { saveLocalLedger,readLocalLedger,LedgerConflict,type LocalLedgerBlobStore } from "./localCupLedgerStorage";
+vi.mock("./_core/env",()=>({ENV:Object.freeze({})}));
+vi.mock("./storage",()=>({storageGetSignedUrl:()=>{throw Error("real_storage_forbidden_fixture");}}));
+beforeEach(()=>vi.stubGlobal("fetch",vi.fn(()=>{throw Error("unmocked_fetch_forbidden_fixture");})));
+afterEach(()=>{expect(fetch).not.toHaveBeenCalled();vi.unstubAllGlobals();});
 const DEVICE="00000000-0000-4000-8000-000000000001";
 const DAY="2026-01-20";
 function observation(index=1){
@@ -16,12 +20,16 @@ const parse=(e= envelope())=>parseLocalLedger(e,"America/Mazatlan");
 function withProof(){const o=observation();o.verification="same_frame_local_cv";o.sameFrameEvidence={imageSha256:"b".repeat(64),capturedAt:"2026-01-20T23:00:01+00:00",sourceMetadataSha256:"c".repeat(64),sourceZoneSha256:"d".repeat(64),targetBox:[.4,.5,.08,.1],cupScore:.8,personDetections:1,gateVersion:"test-local",inferenceLocation:"local_beelink",generativeAiUsed:false};return o;}
 class MemoryStore implements LocalLedgerBlobStore {
  rows=new Map<string,{text:string,etag:string}>();writes=0;loseWrite=false;race=false;
+ calls:Array<{key:string;text:string;expectedEtag:string|null}>=[];
  async read(k:string){return this.rows.get(k)??null;}
  async compareAndPut(k:string,text:string,etag:string|null){
+  this.calls.push({key:k,text,expectedEtag:etag});
+  // A second cooperative writer wins before this create-only request applies.
+  // The request then fails its real origin precondition and must use no-op CAS.
+  if(this.race){this.race=false;this.writes++;this.rows.set(k,{text,etag:`"v${this.writes}"`});}
   if((this.rows.get(k)?.etag??null)!==etag)throw new LedgerConflict("conflict");
   if(this.loseWrite)return;
   this.writes++;this.rows.set(k,{text,etag:`"v${this.writes}"`});
-  if(this.race)throw new LedgerConflict("conflict_after_identical_write");
  }
 }
 
@@ -90,9 +98,28 @@ describe("native local cup ledger validation",()=>{
 
 describe("versioned local ledger storage and receipts",()=>{
  it("confirms only a fresh persisted readback",async()=>{const store=new MemoryStore();const p=parse();const result=await saveLocalLedger(store,p,1,"America/Mazatlan");expect(result.receipt.persisted).toBe(true);expect(result.receipt.externalAiInvoked).toBe(false);expect(store.writes).toBe(1);});
- it("repeated identical submission does not write or duplicate",async()=>{const store=new MemoryStore();const p=parse();await saveLocalLedger(store,p,1,"America/Mazatlan");const r=await saveLocalLedger(store,p,1,"America/Mazatlan");expect(r.disposition).toBe("already_persisted");expect(store.writes).toBe(1);});
+ it("repeated identical submission confirms same bytes through no-op CAS without duplicating history",async()=>{
+  const store=new MemoryStore(),p=parse();await saveLocalLedger(store,p,1,"America/Mazatlan");
+  const key=ledgerStorageKey(1,DEVICE,DAY),before={...store.rows.get(key)!};
+  const r=await saveLocalLedger(store,p,1,"America/Mazatlan");
+  expect(r.disposition).toBe("already_persisted");expect(r.receipt.persisted).toBe(true);expect(store.writes).toBe(2);
+  expect(store.calls.map(c=>c.expectedEtag)).toEqual([null,null,before.etag]);
+  expect(store.calls[2].text).toBe(before.text);expect(store.rows.get(key)!.text).toBe(before.text);
+  expect((await readLocalLedger(store,1,DEVICE,DAY,"America/Mazatlan"))?.records).toHaveLength(1);
+ });
+ it("identical cached bytes cannot receive a receipt after losing no-op origin CAS",async()=>{
+  const store=new MemoryStore(),p=parse();await saveLocalLedger(store,p,1,"America/Mazatlan");
+  const key=ledgerStorageKey(1,DEVICE,DAY),cached={...store.rows.get(key)!};
+  const newer=parse(envelope([observation(1),observation(2)],2,2));
+  await saveLocalLedger(store,newer,1,"America/Mazatlan");const before={...store.rows.get(key)!},writes=store.writes;
+  const staleRead=vi.spyOn(store,"read").mockResolvedValue(cached);
+  await expect(saveLocalLedger(store,p,1,"America/Mazatlan")).rejects.toBeInstanceOf(LedgerConflict);
+  expect(store.writes).toBe(writes);expect(store.rows.get(key)).toEqual(before);
+  expect(store.calls.at(-1)).toMatchObject({text:cached.text,expectedEtag:cached.etag});
+  staleRead.mockRestore();expect((await readLocalLedger(store,1,DEVICE,DAY,"America/Mazatlan"))?.records).toHaveLength(2);
+ });
  it("a successful PUT without a stored document is not a receipt",async()=>{const store=new MemoryStore();store.loseWrite=true;await expect(saveLocalLedger(store,parse(),1,"America/Mazatlan")).rejects.toThrow("persisted_ledger_missing");});
- it("handles a concurrent identical write with real readback",async()=>{const store=new MemoryStore();store.race=true;const r=await saveLocalLedger(store,parse(),1,"America/Mazatlan");expect(r.receipt.persisted).toBe(true);});
+ it("handles a concurrent identical write only after acknowledged no-op CAS and real readback",async()=>{const store=new MemoryStore();store.race=true;const r=await saveLocalLedger(store,parse(),1,"America/Mazatlan");expect(r.receipt.persisted).toBe(true);expect(r.disposition).toBe("already_persisted");expect(store.writes).toBe(2);expect(store.calls.map(c=>c.expectedEtag)).toEqual([null,'"v1"']);});
  it("a new sequence cannot delete old observations",()=>{const before=storedLedger(parse(envelope([observation(1),observation(2)])),1);expect(()=>compareRevision(before,parse(envelope([observation(2)],2)))).toThrow("previous_observation_omitted");});
  it("a stale ledger sequence cannot overwrite a newer one",()=>{expect(()=>compareRevision(storedLedger(parse(envelope([observation()],2)),1),parse())).toThrow("stale_ledger_revision");});
  it("same sequence with altered bytes is a conflict",()=>{expect(()=>compareRevision(storedLedger(parse(),1),parse(envelope([observation(2)])))).toThrow("ledger_revision_conflict");});

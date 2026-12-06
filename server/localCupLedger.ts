@@ -85,6 +85,23 @@ export const localLedgerInputSchema=z.object({sequence:z.number().int().positive
 export type ParsedLocalLedger=ReturnType<typeof parseLocalLedger>;
 export const hashText=(s:string)=>createHash("sha256").update(s,"utf8").digest("hex");
 
+// Server-only envelope metadata. NEVER part of documentJson or observation payloads.
+export const localLedgerVersionBindingSchema=z.object({
+  observedEtag:z.string().max(1024).regex(/^"[\x21\x23-\x7e\x80-\xff]+"$/),
+  documentSha256:sha,sequence:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  observationId:sha,recordRevision:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),payloadSha256:sha,
+}).strict();
+export type LocalLedgerVersionBinding=z.infer<typeof localLedgerVersionBindingSchema>;
+const fenceBase={protocol:z.literal("ojala_local_ledger_object_fence_v1"),token:z.string().uuid(),
+  purpose:z.enum(["native_historical_zone_rebind","native_evidence_submit","native_evidence_finalize"]),eventId:z.number().int().positive().optional(),
+  operationSha256:sha,acquiredAt:z.iso.datetime(),version:localLedgerVersionBindingSchema};
+export const localLedgerFenceSchema=z.discriminatedUnion("state",[
+  z.object({...fenceBase,state:z.literal("held")}).strict(),
+  z.object({...fenceBase,state:z.literal("released"),releasedAt:z.iso.datetime(),
+    sqlOutcome:z.literal("committed_readback_confirmed"),committedRowFingerprint:sha}).strict(),
+]).refine(f=>f.purpose==="native_evidence_submit"||f.eventId!==undefined,"Event ID required for repair/finalize fence");
+export type LocalLedgerFence=z.infer<typeof localLedgerFenceSchema>;
+
 export function parseLocalLedger(input:z.infer<typeof localLedgerInputSchema>, timeZone:string, now=new Date()) {
   localLedgerInputSchema.parse(input);
   if(Buffer.byteLength(input.documentJson,"utf8")>MAX_LOCAL_LEDGER_BYTES || hashText(input.documentJson)!==input.documentSha256)throw Error("ledger_checksum_or_size");
@@ -138,20 +155,31 @@ export function ledgerStorageKey(storeId:number,deviceId:string,day:string) {
   if(!/^\d{4}-\d{2}-\d{2}$/.test(day))throw Error("invalid_day");
   return `local-cup-ledger/v1/store-${storeId}/${deviceId}/${day}.json`;
 }
-export type StoredLocalLedger={schemaVersion:1;storeId:number;sequence:number;documentJson:string;documentSha256:string;receivedAt:string};
+export type StoredLocalLedger={schemaVersion:1;storeId:number;sequence:number;documentJson:string;documentSha256:string;receivedAt:string;serverFence?:LocalLedgerFence};
 export function storedLedger(parsed:ParsedLocalLedger,storeId:number,receivedAt=new Date()):StoredLocalLedger {
   ledgerStorageKey(storeId,parsed.document.deviceId,parsed.document.businessDate);
   return {schemaVersion:1,storeId,sequence:parsed.input.sequence,documentJson:parsed.input.documentJson,documentSha256:parsed.input.documentSha256,receivedAt:receivedAt.toISOString()};
 }
-export function checkStored(value:unknown,storeId:number,deviceId:string,day:string,timeZone:string) {
-  const s=z.object({schemaVersion:z.literal(1),storeId:z.number().int().positive(),sequence:z.number().int().positive(),documentJson:z.string(),documentSha256:sha,receivedAt:iso}).strict().parse(value);
+/** Fence owner inspection only; ordinary readers/writers must use checkStored. */
+export function inspectStoredLedger(value:unknown,storeId:number,deviceId:string,day:string,timeZone:string) {
+  const s=z.object({schemaVersion:z.literal(1),storeId:z.number().int().positive(),sequence:z.number().int().positive(),documentJson:z.string(),documentSha256:sha,receivedAt:iso,serverFence:localLedgerFenceSchema.optional()}).strict().parse(value);
   if(s.storeId!==storeId)throw Error("stored_store_mismatch");
   const p=parseLocalLedger(s,timeZone);
   if(p.document.deviceId!==deviceId || p.document.businessDate!==day)throw Error("stored_scope_mismatch");
+  if(s.serverFence?.state==="held"){
+    const v=s.serverFence.version,index=p.observations.findIndex(o=>o.observationId===v.observationId),r=p.document.records[index];
+    if(v.documentSha256!==s.documentSha256||v.sequence!==s.sequence||!r||v.recordRevision!==r.revision||v.payloadSha256!==r.payloadSha256)throw Error("stored_fence_version_mismatch");
+  }
   return {stored:s,parsed:p};
+}
+export function checkStored(value:unknown,storeId:number,deviceId:string,day:string,timeZone:string) {
+  const checked=inspectStoredLedger(value,storeId,deviceId,day,timeZone);
+  if(checked.stored.serverFence?.state==="held")throw Error("native_rebind_ledger_fenced");
+  return checked;
 }
 export function compareRevision(previous:StoredLocalLedger|null,next:ParsedLocalLedger) {
   if(!previous)return "create" as const;
+  if(previous.serverFence?.state==="held")throw Error("native_rebind_ledger_fenced");
   if(next.input.sequence<previous.sequence)throw Error("stale_ledger_revision");
   if(next.input.sequence===previous.sequence){
     if(next.input.documentSha256!==previous.documentSha256)throw Error("ledger_revision_conflict");

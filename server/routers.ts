@@ -4,6 +4,7 @@ import {NATIVE_EVIDENCE_PROTOCOL,NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,NATIVE_LOC
 import { LOCAL_LEDGER_PROTOCOL, localLedgerInputSchema, parseLocalLedger } from "./localCupLedger";
 import { PlatformGlassStore, PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
 import { DIRECTIONAL_HANDOFF_PROTOCOL, DIRECTIONAL_HANDOFF_RECEIPT_PROTOCOL, directionalHandoffInputSchema, readDirectionalHandoffReceipt, readDirectionalHandoffs, saveDirectionalHandoffs } from "./directionalHandoff";
+import { NativeLedgerFenceHoldError } from "./localCupLedgerObjectFence";
 import { COUNTER_PICKUP_PROTOCOL, COUNTER_PICKUP_RECEIPT_PROTOCOL, counterPickupInputSchema, readCounterPickupReceipt, readCounterPickups, saveCounterPickups, type CounterPickupPhotoReader } from "./counterPickups";
 import { ComparisonSourcesConflict, comparisonBusinessDateSchema, independentManualComparisonInputSchema, readComparisonSources, saveIndependentManualComparison, saveShopifyComparison, shopifyComparisonInputSchema } from "./comparisonSources";
 import { classifyHandoffCupSizes } from "./autoCupSizes";
@@ -1099,7 +1100,7 @@ export const appRouter = router({
           throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Counter pickup receipt is not available" });
         }
       }),
-    localEvidenceCapabilities: publicProcedure.query(()=>({protocol:NATIVE_EVIDENCE_PROTOCOL,receiptProtocol:"ojala_local_cup_evidence_receipt_v1",automaticValidationProtocol:NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,validationBlockerProtocol:"ojala_local_validation_blocker_v1",analysisModel:NATIVE_LOCAL_PROOF_MODEL,finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,scopedByCredential:true,credentialScoped:true,browserRequired:false,externalAiRequired:false,requiresPersistedLocalObservation:true,persistedReadbackRequired:true,source:"verified_snapshot",createsPhysicalCounts:false})),
+    localEvidenceCapabilities: publicProcedure.query(()=>({protocol:NATIVE_EVIDENCE_PROTOCOL,receiptProtocol:"ojala_local_cup_evidence_receipt_v1",automaticValidationProtocol:NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,validationBlockerProtocol:"ojala_local_validation_blocker_v1",objectFenceProtocol:"ojala_local_ledger_object_fence_v1",finalizationObjectFenceRequired:true,analysisModel:NATIVE_LOCAL_PROOF_MODEL,finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,scopedByCredential:true,credentialScoped:true,browserRequired:false,externalAiRequired:false,requiresPersistedLocalObservation:true,persistedReadbackRequired:true,source:"verified_snapshot",createsPhysicalCounts:false})),
     submitLocalCupEvidence: publicProcedure.input(nativeEvidenceUpload.extend({apiKey:z.string().min(1).max(2048)})).mutation(async({ctx,input})=>{
       const clientKey=credentialClientKey(ctx.req);enforceCredentialRateLimit("frigate",clientKey);
       const store=await resolveFrigateStore(input.apiKey);
@@ -1114,6 +1115,7 @@ export const appRouter = router({
       let row: Awaited<ReturnType<typeof getHandoffVisualEventById>> | null=await getHandoffVisualEventById({id:result.eventId,storeId:store.id});
       if(!row)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Native photo row is not available"});
       if(!row.imageKey)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Native photo not confirmed in storage"});
+      let finalizationFence: NonNullable<Awaited<ReturnType<typeof finalizeLocalCupEvidence>>>["nativeObjectFence"] | undefined;
       // Storage succeeded even when processHandoffVisualEvent withheld local
       // validation for a zone mismatch. Reread the blocker from that same row;
       // do not turn an uploaded image into a 500 or invite another upload.
@@ -1125,15 +1127,18 @@ export const appRouter = router({
       if (row?.analysisStatus === "pending_review") {
         try {
           const proof=buildNativeAutomaticValidationProof(observation,row,store.timezone);
-          row=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof,expectedRow:row});
+          const finalized=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof,expectedRow:row,timeZone:store.timezone});
+          finalizationFence=finalized?.nativeObjectFence;
+          row=finalized;
           if (!row) throw new Error("automatic_validation_conflict");
-        } catch {
+        } catch (error) {
+          if(error instanceof NativeLedgerFenceHoldError)throw new TRPCError({code:"CONFLICT",message:`${error.blockerCode}; ledger fence requires reconciliation; token ${error.fenceToken}. Do not repeat upload or finalization.`});
           throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Native photo persisted but automatic local validation was not confirmed; read the receipt before retrying"});
         }
       }
       const receipt=nativeEvidenceReceipt(row,observation,store.id);
       if(!receipt)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Native photo not confirmed in storage"});
-      return {success:true,receipt};
+      return {success:true,receipt,...(finalizationFence?{objectFence:finalizationFence,sqlOutcome:"committed_readback_confirmed" as const,retryable:false as const}:{})};
     }),
     finalizeLocalCupEvidence: publicProcedure.input(nativeEvidenceIdentity.extend({apiKey:z.string().min(1).max(2048)})).mutation(async({ctx,input})=>{
       const clientKey=credentialClientKey(ctx.req);enforceCredentialRateLimit("frigate",clientKey);
@@ -1144,6 +1149,7 @@ export const appRouter = router({
       let observation;try{observation=requireEvidenceObservation(original,input,true);}catch{throw new TRPCError({code:"BAD_REQUEST",message:"Persisted local observation unavailable"});}
       let row: Awaited<ReturnType<typeof getHandoffVisualEventByCapture>> | null=await getHandoffVisualEventByCapture({storeId:store.id,businessDate:observation.businessDate,cameraName:observation.cameraName,cupEventId:observation.sourceEventId});
       if(!row)throw new TRPCError({code:"CONFLICT",message:"Native photo row is not available"});
+      let finalizationFence: NonNullable<Awaited<ReturnType<typeof finalizeLocalCupEvidence>>>["nativeObjectFence"] | undefined;
       try{
         const storedReceipt=nativeEvidenceReceipt(row,observation,store.id);
         if(storedReceipt?.validationBlocker){
@@ -1152,13 +1158,16 @@ export const appRouter = router({
         }
         if(row.analysisStatus==="pending_review"){
           const proof=buildNativeAutomaticValidationProof(observation,row,store.timezone);
-          row=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof,expectedRow:row});
+          const finalized=await finalizeLocalCupEvidence({id:row.id,storeId:store.id,sourceDetail:localEvidenceSource(observation),imageSha256:observation.sameFrameEvidence!.imageSha256,proof,expectedRow:row,timeZone:store.timezone});
+          finalizationFence=finalized?.nativeObjectFence;
+          row=finalized;
           if(!row)throw new Error("automatic_validation_conflict");
         }
         const receipt=nativeEvidenceReceipt(row,observation,store.id);
         if(!receipt)throw new Error("native_receipt_unavailable");
-        return {success:true,receipt};
+        return {success:true,receipt,...(finalizationFence?{objectFence:finalizationFence,sqlOutcome:"committed_readback_confirmed" as const,retryable:false as const}:{})};
       }catch(error){
+        if(error instanceof NativeLedgerFenceHoldError)throw new TRPCError({code:"CONFLICT",message:`${error.blockerCode}; ledger fence requires reconciliation; token ${error.fenceToken}. Do not repeat finalization.`});
         const message=error instanceof Error?error.message:"native_validation_conflict";
         const conflict=/conflict|mismatch|manager|proof_required|source_conflict/i.test(message);
         throw new TRPCError({code:conflict?"CONFLICT":"INTERNAL_SERVER_ERROR",message:message.includes("manager")?"Native photo has a manager decision and was not overwritten":"Native photo automatic validation was not confirmed; no receipt issued"});
