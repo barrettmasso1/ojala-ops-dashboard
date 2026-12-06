@@ -10,7 +10,12 @@ from pathlib import Path
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
+import bar_detector
+import counter_reference
+import size_classifier
 from bar_detector import analyze, init
+from cache_policy import algorithm_fingerprint
+from cache_store import locked_cache, source_snapshot_unchanged
 from counter_reference import VERSION, classify
 from size_classifier import canonical, sha
 
@@ -62,6 +67,9 @@ def main():
     args.cache.mkdir(mode=0o700,parents=True,exist_ok=True)
     model=json.loads(args.model.read_text())
     fingerprint=sha(canonical(model))
+    algorithm=algorithm_fingerprint(Path(counter_reference.__file__).read_bytes(),
+                                    Path(bar_detector.__file__).read_bytes(),
+                                    Path(size_classifier.__file__).read_bytes())
     if sha(args.weights.read_bytes())!=model['localizerSha256']:
         raise ValueError('unexpected_localizer_weights')
     detector=init(args.weights)
@@ -92,22 +100,36 @@ def main():
                 proof=row['sameFrameEvidence']
                 key=sha(canonical([fingerprint,mask_hash,proof['imageSha256'],proof['targetBox']]))
                 path=args.cache/(source+'.json')
-                if path.exists() and json.loads(path.read_text()).get('key')==key:
-                    continue
-                image=root/'evidence'/(proof['imageSha256']+'.jpg')
-                if image.is_symlink() or not image.is_file() or image.stat().st_size>8*1024*1024:
-                    continue
-                pixels=image.read_bytes()
-                if sha(pixels)!=proof['imageSha256']:
-                    continue
-                cups,_=analyze(detector,pixels,geom,masks)
-                try:
-                    assessment=classify(pixels,cups,row,model)
-                except ValueError:
-                    assessment=None
-                atomic(path,dict(key=key,sourceEventId=row['sourceEventId'],imageSha256=proof['imageSha256'],
-                                 targetBox=proof['targetBox'],model=fingerprint,assessment=assessment))
-                print(row['sourceEventId'],assessment['size'] if assessment else 'unknown',flush=True)
+                with locked_cache(path,key,algorithm) as cached:
+                    if cached.skip:
+                        continue
+                    # Replayed backlogs must obey the existing thermal guard
+                    # between images, not only once before an entire backlog.
+                    current_temperature=temperature()
+                    if current_temperature is None or current_temperature>=95:
+                        break
+                    image=root/'evidence'/(proof['imageSha256']+'.jpg')
+                    if image.is_symlink() or not image.is_file() or image.stat().st_size>8*1024*1024:
+                        continue
+                    pixels=image.read_bytes()
+                    if sha(pixels)!=proof['imageSha256']:
+                        continue
+                    # A changed source (including a human review or false-positive
+                    # flag) must not receive a result from this stale snapshot.
+                    if not source_snapshot_unchanged(args.ledger,source,raw):
+                        continue
+                    if not cached.prepare_update():
+                        continue
+                    cups,_=analyze(detector,pixels,geom,masks)
+                    try:
+                        assessment=classify(pixels,cups,row,model)
+                    except ValueError:
+                        assessment=None
+                    if not source_snapshot_unchanged(args.ledger,source,raw):
+                        continue
+                    cached.commit(dict(key=key,sourceEventId=row['sourceEventId'],imageSha256=proof['imageSha256'],
+                                       targetBox=proof['targetBox'],model=fingerprint,assessment=assessment))
+                    print(row['sourceEventId'],assessment['size'] if assessment else 'unknown',flush=True)
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
             print('Classification retry',type(exc).__name__,flush=True)
         time.sleep(5)
