@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   inspectStoredLedger, ledgerStorageKey, localLedgerFenceSchema,
-  type LocalLedgerFence, type LocalLedgerVersionBinding,
+  type LocalLedgerFence, type LocalLedgerVersionBinding, type LocalObservation,
 } from "./localCupLedger";
 import {
   LedgerConflict, requireLocalLedgerObjectFenceCapabilities, type LocalLedgerBlobStore,
@@ -22,7 +22,10 @@ export type NativeLedgerFenceHandle = Awaited<ReturnType<typeof acquireNativeLed
 /** No retry/lease/reentrancy. An uncertain dispatched PUT may arrive later: no
  * SQL is allowed without both successful PUT ACK and exact own-token readback.
  * An existing hold (including this operation after crash) is never stolen. */
-export async function acquireNativeLedgerObjectFence(store:LocalLedgerBlobStore,scope:NativeLedgerFenceScope) {
+export async function acquireNativeLedgerObjectFence(
+  store:LocalLedgerBlobStore,scope:NativeLedgerFenceScope,
+  validateBeforeAcquisition?:(observation:LocalObservation)=>void,
+) {
   requireLocalLedgerObjectFenceCapabilities(store);
   const key=ledgerStorageKey(scope.storeId,scope.deviceId,scope.businessDate);
   const before=await store.read(key);
@@ -32,6 +35,9 @@ export async function acquireNativeLedgerObjectFence(store:LocalLedgerBlobStore,
   const index=checked.parsed.observations.findIndex(o=>o.observationId===scope.observationId);
   const record=checked.parsed.document.records[index];
   if(!record)throw Error("native_rebind_observation_required");
+  // Validate the observation from the same read whose ETag conditions the PUT.
+  // A stale read cannot acquire a fence over a newer ledger version.
+  validateBeforeAcquisition?.(checked.parsed.observations[index]);
   const version:LocalLedgerVersionBinding={observedEtag:before.etag,sequence:checked.stored.sequence,
     documentSha256:checked.stored.documentSha256,observationId:scope.observationId,
     recordRevision:record.revision,payloadSha256:record.payloadSha256};
@@ -84,8 +90,9 @@ export async function releaseNativeLedgerObjectFence(handle:NativeLedgerFenceHan
  * Never release in finally/catch. SQL is never repeated within this operation. */
 export async function runWithNativeLedgerObjectFence<T extends {rowFingerprint:string}>(
   store:LocalLedgerBlobStore,scope:NativeLedgerFenceScope,executeAndConfirmSql:(handle:NativeLedgerFenceHandle)=>Promise<T>,
+  validateBeforeAcquisition?:(observation:LocalObservation)=>void,
 ) {
-  const handle=await acquireNativeLedgerObjectFence(store,scope);
+  const handle=await acquireNativeLedgerObjectFence(store,scope,validateBeforeAcquisition);
   let result:T;
   try { result=await executeAndConfirmSql(handle); }
   catch { throw new NativeLedgerFenceHoldError("native_rebind_sql_outcome_unconfirmed_fenced",handle.fence.token); }

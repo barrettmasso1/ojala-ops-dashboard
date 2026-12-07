@@ -7,7 +7,7 @@ import { and, count, desc, eq, gte, isNotNull, isNull, lte, or, sql } from "driz
 import { nativeRebindRowFingerprint, readNativeHistoricalZoneAudit } from "./nativeHistoricalZoneAudit";
 import { PlatformLocalLedgerStore } from "./localCupLedgerStorage";
 import { runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
-import { hashText } from "./localCupLedger";
+import { hashText, type LocalObservation } from "./localCupLedger";
 import { createHash, randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
@@ -2918,6 +2918,18 @@ export async function finalizeLocalCupEvidence(input: {
     throw new Error("native_evidence_proof_binding_mismatch");
   }
   const expectedFingerprint = nativeRebindRowFingerprint(input.expectedRow);
+  function validatePinnedProof(observation: LocalObservation) {
+    const reconstructed = buildNativeAutomaticValidationProof(observation, input.expectedRow,
+      input.timeZone, new Date(proof.validatedAt));
+    const { ledgerVersionBinding: _priorBinding, historicalZoneRebindAudit: priorAudit, ...semanticProof } = proof;
+    const { historicalZoneRebindAudit: reconstructedAudit, ...reconstructedSemanticProof } = reconstructed;
+    // Legacy internal proofs may omit the optional server-owned SQL audit. Its
+    // omission cannot reject an otherwise exact CV proof, but a present divergent
+    // audit is never accepted. The locked row below remains the audit authority.
+    if (JSON.stringify(reconstructedSemanticProof) !== JSON.stringify(semanticProof)) throw Error("native_evidence_stale_ledger_proof");
+    if (priorAudit && JSON.stringify(priorAudit) !== JSON.stringify(reconstructedAudit)) throw Error("native_evidence_audit_conflict");
+    return reconstructed;
+  }
   // Every native finalization entry point comes through this function. A proof
   // already read in JS is not authority: reserve the same object and reconstruct
   // it from the pinned observation before taking the SQL lock. No nested fence.
@@ -2928,15 +2940,7 @@ export async function finalizeLocalCupEvidence(input: {
     operationSha256: hashText(JSON.stringify([storeId, input.id, input.sourceDetail,
       input.imageSha256, expectedFingerprint, proof])),
   }, async handle => {
-  const reconstructed = buildNativeAutomaticValidationProof(handle.observation, input.expectedRow,
-    input.timeZone, new Date(proof.validatedAt));
-  const { ledgerVersionBinding: _priorBinding, historicalZoneRebindAudit: priorAudit, ...semanticProof } = proof;
-  const { historicalZoneRebindAudit: reconstructedAudit, ...reconstructedSemanticProof } = reconstructed;
-  // Legacy internal proofs may omit the optional server-owned SQL audit. Its
-  // omission cannot reject an otherwise exact CV proof, but a present divergent
-  // audit is never accepted. The locked row below remains the audit authority.
-  if (JSON.stringify(reconstructedSemanticProof) !== JSON.stringify(semanticProof)) throw Error("native_evidence_stale_ledger_proof");
-  if (priorAudit && JSON.stringify(priorAudit) !== JSON.stringify(reconstructedAudit)) throw Error("native_evidence_audit_conflict");
+  const reconstructed = validatePinnedProof(handle.observation);
   const fencedProof = parseNativeAutomaticValidationProof({ ...reconstructed, ledgerVersionBinding: handle.auditBinding });
   const transactionRow = await db.transaction(async tx => {
     const where = and(eq(frigateHandoffVisualEvents.id, input.id), eq(frigateHandoffVisualEvents.storeId, storeId));
@@ -2994,7 +2998,7 @@ export async function finalizeLocalCupEvidence(input: {
   if (!committed || (transactionRow && nativeRebindRowFingerprint(committed) !== nativeRebindRowFingerprint(transactionRow)))
     throw Error("native_evidence_post_commit_readback_conflict");
   return { rowFingerprint: nativeRebindRowFingerprint(committed), row: transactionRow };
-  });
+  }, validatePinnedProof);
   return result.row ? { ...result.row, nativeObjectFence: result.objectFence, nativeSqlOutcome: result.sqlOutcome } : null;
 }
 
