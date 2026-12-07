@@ -220,14 +220,14 @@ describe("durable audit survives existing native finalization", () => {
     await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC"); const input = finalizeRequest(); delete input.proof.historicalZoneRebindAudit;
     const saved = await finalizeLocalCupEvidence(input); expect(JSON.parse(saved!.analysisEvidenceJson!).historicalZoneRebindAudit.entries).toHaveLength(1);
   });
-  it("a present divergent optional audit never authorizes SQL", async () => {
+  it("a divergent optional audit is rejected before acquiring a fence", async () => {
     await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC");
     const input = finalizeRequest(), before = structuredClone(state.row), writes = state.writes.length;
+    const objectBefore = { ...state.store.current };
     input.proof.historicalZoneRebindAudit!.entries[0].administratorUserId++;
-    await expect(finalizeLocalCupEvidence(input)).rejects.toMatchObject({
-      blockerCode: "native_rebind_sql_outcome_unconfirmed_fenced", fenceToken: expect.any(String),
-    });
-    expectHeld(); expect(state.row).toEqual(before); expect(state.writes).toHaveLength(writes);
+    await expect(finalizeLocalCupEvidence(input)).rejects.toThrow("native_evidence_audit_conflict");
+    expect(state.store.current).toEqual(objectBefore);
+    expect(state.row).toEqual(before); expect(state.writes).toHaveLength(writes);
   });
   it.each(["snapshot", "audit", "review", "lease", "image", "notes"])("stale finalizer proof cannot overwrite a concurrent %s change", async mode => {
     await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC"); const input = finalizeRequest(), writesBefore = state.writes.length;
@@ -272,24 +272,23 @@ describe("durable audit survives existing native finalization", () => {
 });
 
 describe("direct native finalizer self-fence regressions", () => {
-  it("detector exclusion published before acquire invalidates old JS proof, never approves and retains hold", async () => {
+  it("detector exclusion rejects the stale proof before creating a hold", async () => {
     await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC");
     const input = finalizeRequest(), before = structuredClone(state.row), writes = state.writes.length;
     await publishObservation({ ...f.observation, sourceFalsePositive: true, verification: "detector_rejected" });
     const ledgerBefore = ledgerEnvelope(), calls = state.ledgerWrite.mock.calls.length;
-    await expect(finalizeLocalCupEvidence(input)).rejects.toMatchObject({ blockerCode: "native_rebind_sql_outcome_unconfirmed_fenced", fenceToken: expect.any(String) });
-    expectHeld(); expectLedgerPreserved(ledgerBefore); expect(state.writes).toHaveLength(writes); expect(state.row).toEqual(before);
+    await expect(finalizeLocalCupEvidence(input)).rejects.toThrow();
+    expect(ledgerEnvelope()).toEqual(ledgerBefore); expect(state.writes).toHaveLength(writes); expect(state.row).toEqual(before);
     expect(state.row.analysisStatus).toBe("pending_review"); expect(state.row.analysisAttempts).toBe(0);
-    expect(state.ledgerWrite.mock.calls).toHaveLength(calls + 1);
-    expect(ledgerEnvelope().serverFence).toMatchObject({ purpose: "native_evidence_finalize", version: { sequence: 2, recordRevision: 2 } });
+    expect(state.ledgerWrite.mock.calls).toHaveLength(calls);
   });
   it("CV proof changed before acquire rejects stale JS proof with zero additional SQL and durable audit intact", async () => {
     await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC");
     const input = finalizeRequest(), before = structuredClone(state.row), writes = state.writes.length;
     await publishObservation({ ...f.observation, sameFrameEvidence: { ...f.observation.sameFrameEvidence!, cupScore: .81 } });
     const ledgerBefore = ledgerEnvelope();
-    await expect(finalizeLocalCupEvidence(input)).rejects.toMatchObject({ blockerCode: "native_rebind_sql_outcome_unconfirmed_fenced", fenceToken: expect.any(String) });
-    expectHeld(); expectLedgerPreserved(ledgerBefore); expect(state.writes).toHaveLength(writes); expect(state.row).toEqual(before);
+    await expect(finalizeLocalCupEvidence(input)).rejects.toThrow("native_evidence_stale_ledger_proof");
+    expect(ledgerEnvelope()).toEqual(ledgerBefore); expect(state.writes).toHaveLength(writes); expect(state.row).toEqual(before);
     expect(state.row.analysisStatus).toBe("pending_review"); expect(state.row.analysisAttempts).toBe(0);
     expect(JSON.parse(state.row.analysisEvidenceJson).historicalZoneRebindAudit).toEqual(JSON.parse(before.analysisEvidenceJson).historicalZoneRebindAudit);
   });
