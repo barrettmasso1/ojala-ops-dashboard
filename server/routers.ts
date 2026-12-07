@@ -53,6 +53,7 @@ import {
   listSubmissionHistoryEntries,
   listChecklistQuestions,
   listInventoryItems,
+  getGelatoVolumeReadings,
   listReadyMadeGelatoWeights,
   listRecipesWithCosts,
   removeChecklistQuestion,
@@ -63,6 +64,7 @@ import {
   saveChecklistQuestion,
   saveAttendanceEntry,
   saveInventoryItem,
+  saveGelatoVolumeReading,
   saveReadyMadeGelatoWeights,
   STAFF_ATTENDANCE_NAMES,
   getActiveStoreById,
@@ -76,6 +78,7 @@ import {
   importReviewedFrigateCupCount,
   upsertUser,
 } from "./db";
+import { gelatoLitersSchema } from "../shared/gelatoVolume";
 import { extractGelatoPhotos } from "./gelatoPhotoPilot";
 import { formatPacificDateTime, getBusinessDateTimeTimestamp, getPacificBusinessDate, getPacificSundayWeekStart, getPacificWeekStart, isFuturePacificBusinessDate } from "./storeBusinessDate";
 import { legacyCredentialsMatch } from "./storeCredentials";
@@ -639,6 +642,23 @@ export const appRouter = router({
   forms: router({
     checklistQuestions: protectedProcedure.input(z.object({ checklistType: checklistTypeSchema })).query(async ({ ctx, input }) => listChecklistQuestions(input.checklistType, ctx.user.storeId)),
     inventoryItems: protectedProcedure.query(async ({ ctx }) => listInventoryItems(ctx.user.storeId)),
+    gelatoVolume: protectedProcedure.input(z.object({ businessDate: requiredBusinessDateSchema })).query(({ ctx, input }) =>
+      getGelatoVolumeReadings(ctx.user.storeId, input.businessDate)),
+    submitGelatoVolume: protectedProcedure.input(z.object({
+      businessDate: requiredBusinessDateSchema,
+      shiftType: z.enum(["opening", "closing"]),
+      liters: gelatoLitersSchema,
+    })).mutation(async ({ ctx, input }) => {
+      const businessDate = requireCurrentStaffBusinessDate(input.businessDate, ctx.storeTimezone);
+      await saveGelatoVolumeReading({
+        storeId: ctx.user.storeId,
+        businessDate,
+        shiftType: input.shiftType,
+        liters: input.liters,
+        submittedByUserId: ctx.user.id,
+      });
+      return { liters: input.liters };
+    }),
     readyMadeGelatoWeights: protectedProcedure.input(z.object({ businessDate: z.string().optional() }).optional()).query(async ({ ctx, input }) => listReadyMadeGelatoWeights(input?.businessDate, ctx.user.storeId)),
     submissionStatus: protectedProcedure
       .input(

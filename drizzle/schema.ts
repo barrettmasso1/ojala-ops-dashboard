@@ -158,6 +158,18 @@ export const inventoryItems = mysqlTable("inventoryItems", {
   storeIndex: index("idx_inventoryItems_storeId").on(table.storeId),
 }));
 
+export const gelatoVolumeReadings = mysqlTable("gelatoVolumeReadings", {
+  id: int("id").autoincrement().primaryKey(),
+  storeId: int("storeId").notNull().references(() => stores.id, { onDelete: "restrict", onUpdate: "cascade" }),
+  businessDate: varchar("businessDate", { length: 10 }).notNull(),
+  shiftType: mysqlEnum("gelatoVolumeShiftType", ["opening", "closing"]).notNull(),
+  liters: decimal("liters", { precision: 10, scale: 2 }).notNull(),
+  submittedByUserId: int("submittedByUserId").notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+}, table => ({
+  shiftReading: uniqueIndex("uq_gelatoVolumeReadings_store_date_shift").on(table.storeId, table.businessDate, table.shiftType),
+}));
+
 export const readyMadeGelatoWeights = mysqlTable("readyMadeGelatoWeights", {
   id: int("id").autoincrement().primaryKey(),
   storeId: int("storeId").notNull().default(1).references(() => stores.id, { onDelete: "restrict", onUpdate: "cascade" }),
