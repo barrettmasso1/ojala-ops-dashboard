@@ -12,6 +12,8 @@ export function ShiftCupCountsPanel({ businessDate }: { businessDate: string }) 
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saved, setSaved] = useState(false);
   const confirmed = query.data;
+  const canCreateIfAbsent = query.isError && !confirmed && query.error?.data?.code === "INTERNAL_SERVER_ERROR";
+  const canEnterCounts = !query.isPending && (!query.isError || canCreateIfAbsent);
   const values = draft?.values ?? {
     chico: confirmed ? String(confirmed.record.counts.chico) : "",
     mediano: confirmed ? String(confirmed.record.counts.mediano) : "",
@@ -27,7 +29,7 @@ export function ShiftCupCountsPanel({ businessDate }: { businessDate: string }) 
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft || query.isError || query.isPending || save.isPending) return;
+    if (!draft || !canEnterCounts || save.isPending) return;
     if (!shiftCupSizes.every(size => /^\d{1,5}$/.test(draft.values[size]) && Number(draft.values[size]) <= 10000)) return;
     const counts: ShiftCupCounts = {
       chico: Number(draft.values.chico), mediano: Number(draft.values.mediano),
@@ -49,8 +51,8 @@ export function ShiftCupCountsPanel({ businessDate }: { businessDate: string }) 
       <p className="text-sm text-[#52665f]">Conteo manual acumulado del {businessDate}. Guardarlo mantiene abierto el turno.</p>
       {confirmed && <p className="mt-3 font-medium">Total registrado: {totalShiftCupCounts(confirmed.record.counts)} vasos</p>}
       {query.isPending && <p role="status">Consultando conteo manual…</p>}
-      {query.isError && <p role="alert">No se pudo consultar el conteo manual.</p>}
-      {!query.isPending && !query.isError && (
+      {query.isError && <p role="alert">No se pudo consultar el conteo manual. {canCreateIfAbsent && "Puedes registrar el primer conteo si la fecha aún está vacía."}</p>}
+      {canEnterCounts && (
         <form onSubmit={submit} className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
           {shiftCupSizes.map(size => (
             <label key={size} className="flex flex-col gap-1 text-sm">
