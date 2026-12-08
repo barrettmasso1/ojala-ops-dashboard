@@ -1,3 +1,4 @@
+import { ShiftCupCountsPanel } from "@/components/ShiftCupCountsPanel";
 import { hasClosingRecord, LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { LocalCupLedgerPanel } from "@/components/LocalCupLedgerPanel";
 import { ComparisonSourcesPanel } from "@/components/ComparisonSourcesPanel";
@@ -1822,6 +1823,7 @@ export default function ManagerDashboard() {
                 </div>
               </div>
             </div>
+            {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><ShiftCupCountsPanel key={selectedDate} businessDate={selectedDate} /></div>}
             {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><LocalCupLedgerPanel businessDate={selectedDate} /></div>}
             {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><HandoffVisualEvidenceOverviewPanel presentation={handoffVisualEvidencePresentation} businessDate={selectedDate} timeZone={timeZone} lastSuccessfulQueryAt={handoffVisualEvidenceOverviewQuery.dataUpdatedAt > 0 ? handoffVisualEvidenceOverviewQuery.dataUpdatedAt : null} /></div>}
             <div className="p-8 lg:p-10">

@@ -155,11 +155,12 @@ export class PlatformCounterPickupStore implements LocalLedgerBlobStore {
 
 /** Persisted comparison sources are private aggregate documents, separate from ledgers and media. */
 export class PlatformComparisonSourcesStore implements LocalLedgerBlobStore {
-  constructor(private readonly tenantStoreId:number) {
+  constructor(private readonly tenantStoreId:number, private readonly namespace:"comparison-sources"|"shift-cup-counts"="comparison-sources") {
     if(!Number.isSafeInteger(tenantStoreId)||tenantStoreId<1)throw Error("invalid_comparison_sources_tenant");
   }
   private acceptsTenantKey(key:string) {
-    return safeComparisonSourcesKey(key)&&key.startsWith(`comparison-sources/v1/store-${this.tenantStoreId}/`);
+    const validKey=this.namespace==="comparison-sources" ? safeComparisonSourcesKey(key) : /^shift-cup-counts\/v1\/store-[1-9]\d*\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
+    return validKey&&key.startsWith(`${this.namespace}/v1/store-${this.tenantStoreId}/`);
   }
   async read(key:string) {
     if(!this.acceptsTenantKey(key))throw Error("invalid_comparison_sources_storage_key");

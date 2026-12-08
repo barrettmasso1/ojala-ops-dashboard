@@ -1,3 +1,4 @@
+import { readShiftCupCounts, saveShiftCupCounts, ShiftCupCountConflict, validateShiftCupDate } from "./shiftCupCounts";
 import { glassDayView, glassRecordSchema, saveGlassObservation } from "./glassObservations";
 import counterSizeCalibration from "./counterSizeCalibration.json";
 import {NATIVE_EVIDENCE_PROTOCOL,NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,NATIVE_LOCAL_PROOF_MODEL,nativeEvidenceIdentity,nativeEvidenceUpload,requireEvidenceObservation,validateNativeEvidence,localEvidenceSource,nativeEvidenceReceipt,isNativeLocalEvidenceSource,buildNativeAutomaticValidationProof} from "./nativeLocalEvidence";
@@ -1342,6 +1343,40 @@ export const appRouter = router({
       }),
   }),
   dashboard: router({
+    shiftCupCounts: adminProcedure
+      .input(z.object({ businessDate: comparisonBusinessDateSchema }).strict())
+      .query(async ({ ctx, input }) => {
+        const store = await getActiveStoreById(ctx.user.storeId);
+        if (!store) throw new TRPCError({ code: "FORBIDDEN", message: "Tienda no disponible." });
+        try { validateShiftCupDate(input.businessDate, store.timezone); }
+        catch { throw new TRPCError({ code: "BAD_REQUEST", message: "Fecha de operación inválida." }); }
+        return readShiftCupCounts(new PlatformComparisonSourcesStore(store.id, "shift-cup-counts"), store.id, input.businessDate);
+      }),
+    saveShiftCupCounts: adminProcedure
+      .input(z.object({
+        businessDate: comparisonBusinessDateSchema,
+        expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+        counts: z.object({
+          chico: z.number().int().min(0).max(10000),
+          mediano: z.number().int().min(0).max(10000),
+          pint: z.number().int().min(0).max(10000),
+          litro: z.number().int().min(0).max(10000),
+        }).strict(),
+      }).strict())
+      .mutation(async ({ ctx, input }) => {
+        const store = await getActiveStoreById(ctx.user.storeId);
+        if (!store) throw new TRPCError({ code: "FORBIDDEN", message: "Tienda no disponible." });
+        try { validateShiftCupDate(input.businessDate, store.timezone); }
+        catch { throw new TRPCError({ code: "BAD_REQUEST", message: "Fecha de operación inválida." }); }
+        try {
+          return await saveShiftCupCounts(new PlatformComparisonSourcesStore(store.id, "shift-cup-counts"), store.id, ctx.user.id, input);
+        } catch (error) {
+          if (error instanceof ShiftCupCountConflict) {
+            throw new TRPCError({ code: "CONFLICT", message: "El conteo cambió. Carga la versión guardada y vuelve a editar." });
+          }
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "No se pudo confirmar el registro. Comprueba el conteo guardado antes de reintentar.", cause: error });
+        }
+      }),
     daily: adminProcedure
       .input(
         z.object({
