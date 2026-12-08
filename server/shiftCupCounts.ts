@@ -48,7 +48,8 @@ export async function saveShiftCupCounts(
   input: { businessDate: string; expectedRevision: string | null; counts: ShiftCupCounts },
 ) {
   const counts = parseShiftCupCounts(input.counts);
-  const current = await readStored(store, storeId, input.businessDate);
+  // An absent object can return 403 on GET. A first save uses If-None-Match: *.
+  const current = input.expectedRevision === null ? null : await readStored(store, storeId, input.businessDate);
   if (current && JSON.stringify(current.record.counts) === JSON.stringify(counts)) {
     return { record: current.record, revision: current.revision };
   }
@@ -58,8 +59,10 @@ export async function saveShiftCupCounts(
   try {
     await store.compareAndPut(keyFor(storeId, input.businessDate), body, current?.etag ?? null);
   } catch (error) {
-    if (error instanceof LedgerConflict) throw new ShiftCupCountConflict();
-    throw error;
+    if (!(error instanceof LedgerConflict)) throw error;
+    const existing = await readShiftCupCounts(store, storeId, input.businessDate);
+    if (existing && JSON.stringify(existing.record.counts) === JSON.stringify(counts)) return existing;
+    throw new ShiftCupCountConflict();
   }
   const readback = await readShiftCupCounts(store, storeId, input.businessDate);
   const expected = createHash("sha256").update(body).digest("hex");
