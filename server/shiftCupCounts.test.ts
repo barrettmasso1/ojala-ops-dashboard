@@ -28,6 +28,25 @@ describe("shift cup counts", () => {
     expect(await readShiftCupCounts(store, 1, "2026-01-08")).toBeNull();
   });
 
+  it("creates a day when the provider denies reads of absent objects and never replaces an existing count on a create", async () => {
+    const underlying = memoryStore();
+    const store = {
+      ...underlying,
+      async read(key: string) {
+        const found = await underlying.read(key);
+        if (!found) throw new Error("provider denied read of absent object");
+        return found;
+      },
+    };
+    const first = await saveShiftCupCounts(store, 1, 7, input);
+    expect(await saveShiftCupCounts(store, 1, 7, input)).toEqual(first);
+    await expect(saveShiftCupCounts(store, 1, 7, {
+      ...input, counts: { ...input.counts, chico: 9 },
+    })).rejects.toBeInstanceOf(ShiftCupCountConflict);
+    expect(await readShiftCupCounts(store, 1, input.businessDate)).toEqual(first);
+    expect(underlying.writes()).toBe(1);
+  });
+
   it("guards simultaneous changes and preserves the winning submission", async () => {
     const store = memoryStore();
     const first = await saveShiftCupCounts(store, 1, 7, input);
