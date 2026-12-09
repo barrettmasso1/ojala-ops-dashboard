@@ -2121,6 +2121,19 @@ describe("native local photo API without browser or cloud analysis",()=>{
   dbMocks.getActiveHandoffCameraZone.mockResolvedValue(visualZone);dbMocks.reserveHandoffVisualEvent.mockResolvedValue({event:{...f.row,imageKey:null},created:true});
   dbMocks.attachHandoffVisualImage.mockResolvedValue(f.row);dbMocks.getHandoffVisualEventById.mockResolvedValue(f.row);dbMocks.getHandoffVisualEventByCapture.mockResolvedValue(f.row);dbMocks.finalizeLocalCupEvidence.mockImplementation(async ({proof}: {proof: unknown})=>({...f.row,analysisStatus:"approved_by_ai",analysisModel:"ojala_local_cv_proof_v1",analysisEvidenceJson:JSON.stringify(proof),analysisAttempts:1}));storageMocks.storagePut.mockResolvedValue({key:"private.jpg",url:"private"});
  });
+ it.each(["submit", "finalize", "receipt"] as const)("maps an existing hold to controlled 409 before %s can write or finalize", async mode => {
+  const f = sample();
+  localLedgerMocks.readLocalEvidenceObservation.mockRejectedValueOnce(new Error("native_rebind_ledger_fenced"));
+  const caller = appRouter.createCaller(createContext(null));
+  const identity = { apiKey: f.input.apiKey, deviceId: f.input.deviceId, businessDate: f.input.businessDate, observationId: f.input.observationId };
+  const request = mode === "submit" ? caller.frigate.submitLocalCupEvidence(f.input)
+   : mode === "finalize" ? caller.frigate.finalizeLocalCupEvidence(identity) : caller.frigate.localCupEvidenceReceipt(identity);
+  await expect(request).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("native_rebind_ledger_fenced") });
+  expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+  expect(dbMocks.reserveHandoffVisualEvent).not.toHaveBeenCalled();
+  expect(dbMocks.getHandoffVisualEventByCapture).not.toHaveBeenCalled();
+  expect(storageMocks.storagePut).not.toHaveBeenCalled();
+ });
  it("publishes explicit capability without credentials",async()=>expect(await appRouter.createCaller(createContext(null)).frigate.localEvidenceCapabilities()).toMatchObject({externalAiRequired:false,browserRequired:false,scopedByCredential:true,credentialScoped:true,requiresPersistedLocalObservation:true,automaticValidationProtocol:"ojala_local_automatic_validation_v1",objectFenceProtocol:"ojala_local_ledger_object_fence_v1",finalizationObjectFenceRequired:true,analysisModel:"ojala_local_cv_proof_v1",finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,persistedReadbackRequired:true,createsPhysicalCounts:false}));
  it.each(["submit", "finalize"] as const)("reports uncertain %s fence with its controlled token and no second SQL", async mode=>{
   const {NativeLedgerFenceHoldError}=await import("./localCupLedgerObjectFence");

@@ -1127,7 +1127,8 @@ export const appRouter = router({
       const store=await resolveFrigateStore(input.apiKey);
       if(!store){recordCredentialFailure("frigate",clientKey);throw new TRPCError({code:"UNAUTHORIZED",message:"Unauthorized"});}
       clearCredentialFailures("frigate",clientKey);
-      const original=await readLocalEvidenceObservation(new PlatformLocalLedgerStore(),store.id,input.deviceId,input.businessDate,input.observationId,store.timezone);
+      const original=await readLocalEvidenceObservation(new PlatformLocalLedgerStore(),store.id,input.deviceId,input.businessDate,input.observationId,store.timezone)
+        .catch(error => { throw new TRPCError(localLedgerRouteFailure(error,"receipt")); });
       let observation;let metadata;
       try{observation=requireEvidenceObservation(original,input,true);metadata=validateNativeEvidence(observation,input,store.timezone);}
       catch{throw new TRPCError({code:"BAD_REQUEST",message:"Evidence must match its persisted local observation"});}
@@ -1166,7 +1167,8 @@ export const appRouter = router({
       const store=await resolveFrigateStore(input.apiKey);
       if(!store){recordCredentialFailure("frigate",clientKey);throw new TRPCError({code:"UNAUTHORIZED",message:"Unauthorized"});}
       clearCredentialFailures("frigate",clientKey);
-      const original=await readLocalEvidenceObservation(new PlatformLocalLedgerStore(),store.id,input.deviceId,input.businessDate,input.observationId,store.timezone);
+      const original=await readLocalEvidenceObservation(new PlatformLocalLedgerStore(),store.id,input.deviceId,input.businessDate,input.observationId,store.timezone)
+        .catch(error => { throw new TRPCError(localLedgerRouteFailure(error,"receipt")); });
       let observation;try{observation=requireEvidenceObservation(original,input,true);}catch{throw new TRPCError({code:"BAD_REQUEST",message:"Persisted local observation unavailable"});}
       let row: Awaited<ReturnType<typeof getHandoffVisualEventByCapture>> | null=await getHandoffVisualEventByCapture({storeId:store.id,businessDate:observation.businessDate,cameraName:observation.cameraName,cupEventId:observation.sourceEventId});
       if(!row)throw new TRPCError({code:"CONFLICT",message:"Native photo row is not available"});
@@ -1199,7 +1201,8 @@ export const appRouter = router({
       const store=await resolveFrigateStore(input.apiKey);
       if(!store){recordCredentialFailure("frigate",clientKey);throw new TRPCError({code:"UNAUTHORIZED",message:"Unauthorized"});}
       clearCredentialFailures("frigate",clientKey);
-      const original=await readLocalEvidenceObservation(new PlatformLocalLedgerStore(),store.id,input.deviceId,input.businessDate,input.observationId,store.timezone);
+      const original=await readLocalEvidenceObservation(new PlatformLocalLedgerStore(),store.id,input.deviceId,input.businessDate,input.observationId,store.timezone)
+        .catch(error => { throw new TRPCError(localLedgerRouteFailure(error,"receipt")); });
       let observation;try{observation=requireEvidenceObservation(original,input);}catch{throw new TRPCError({code:"BAD_REQUEST",message:"Persisted local observation unavailable"});}
       const row=await getHandoffVisualEventByCapture({storeId:store.id,businessDate:observation.businessDate,cameraName:observation.cameraName,cupEventId:observation.sourceEventId});
       try{return {receipt:nativeEvidenceReceipt(row,observation,store.id)};}catch{throw new TRPCError({code:"CONFLICT",message:"Photo provenance conflicts; no native receipt issued"});}

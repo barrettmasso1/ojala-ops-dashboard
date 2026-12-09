@@ -21,6 +21,7 @@ import { buildManagerReconciliationSnapshot, formatManagerWeightLabel, MANAGER_I
 import { parseRecoveryImportJson, type RecoveryImportBatch } from "@/lib/handoffRecoveryImport";
 import { parseVerifiedSnapshotImportJson, type VerifiedSnapshotImportBatch } from "@/lib/handoffVerifiedSnapshotImport";
 import { buildHandoffVisualEvidencePresentation, handoffReviewHref, requestedDashboardBusinessDate } from "@/lib/handoffVisualOverview";
+import { demoBarrettHref } from "@/lib/barrettDemoStorage";
 import { trpc } from "@/lib/trpc";
 import { applyAnalyzedPhotoPanSetup, getAnalyzedPhotoCombinedGrossWeightKg, getAnalyzedPhotoPanSetup } from "./EmployeePortal";
 import { formatBusinessCalendarDate, formatBusinessTime, getBusinessDate, getPacificBusinessDate, getPacificSundayWeekStart, getPacificWeekStart, PACIFIC_TIME_ZONE } from "../../../shared/businessDate";
@@ -1747,6 +1748,7 @@ export default function ManagerDashboard() {
               </p>
               <h1 className="mt-4 font-serif text-4xl tracking-tight text-[#1f2b27] md:text-5xl">{heroTitle}</h1>
               <p className="mt-5 max-w-2xl text-base leading-7 text-[#65716b]">{heroCopy}</p>
+              {isAdmin ? <Link href={demoBarrettHref(selectedDate)} className="mt-5 inline-flex items-center rounded-full border border-[#52665f] bg-[#f4f8f3] px-5 py-3 text-sm font-semibold text-[#43554f] transition hover:bg-[#e8f0e6] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#52665f]">Abrir Demo Barrett · FICTICIO · {selectedDate}</Link> : null}
               <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
                 {isTimeBookRoute ? (
                   <div className="grid flex-1 gap-3 md:grid-cols-2 xl:max-w-[560px]">

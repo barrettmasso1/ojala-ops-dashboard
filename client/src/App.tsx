@@ -11,6 +11,7 @@ const EmployeePortal = lazy(() => import("./pages/EmployeePortal"));
 const Home = lazy(() => import("./pages/Home"));
 const InventoryForm = lazy(() => import("./pages/InventoryForm"));
 const ManagerDashboard = lazy(() => import("./pages/ManagerDashboard"));
+const DemoBarrett = lazy(() => import("./pages/DemoBarrett"));
 const OpeningForm = lazy(() => import("./pages/OpeningForm"));
 const StaffLogin = lazy(() => import("./pages/StaffLogin"));
 const StoreSettings = lazy(() => import("./pages/StoreSettings"));
@@ -39,6 +40,7 @@ function Router() {
         <Route path="/dashboard/forms" component={ManagerDashboard} />
         <Route path="/dashboard/history" component={ManagerDashboard} />
         <Route path="/dashboard/handoff-review" component={ManagerDashboard} />
+        <Route path="/dashboard/demo-barrett" component={DemoBarrett} />
         <Route path="/dashboard/analysis" component={ManagerDashboard} />
         <Route path="/dashboard" component={ManagerDashboard} />
         <Route path="/cookbook" component={ManagerDashboard} />

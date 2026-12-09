@@ -272,6 +272,39 @@ describe("durable audit survives existing native finalization", () => {
 });
 
 describe("direct native finalizer self-fence regressions", () => {
+  it.each(["lease", "review", "attempts"])("known SQL %s blocks before any object reservation", async condition => {
+    state.row.zoneGeometryJson = state.zone.polygonJson;
+    state.row.zoneGeometryVersion = state.zone.geometryVersion;
+    if (condition === "lease") { state.row.analysisLeaseToken = "active-worker"; state.row.analysisLeaseUntil = new Date(Date.now() + 60000); }
+    if (condition === "review") { state.row.reviewedAt = new Date(); state.row.reviewedByUserId = 99; }
+    if (condition === "attempts") state.row.analysisAttempts = 2;
+    const before = ledgerEnvelope();
+    await expect(finalizeLocalCupEvidence(finalizeRequest())).rejects.toThrow("native_evidence_finalization_not_ready");
+    expect(ledgerEnvelope()).toEqual(before); expect(state.ledgerWrite).not.toHaveBeenCalled();
+    expect(state.writes).toHaveLength(0); expect(state.locks).toHaveLength(0);
+  });
+  it("SQL fingerprint changed before preflight rejects without acquiring a hold", async () => {
+    state.row.zoneGeometryJson = state.zone.polygonJson;
+    state.row.zoneGeometryVersion = state.zone.geometryVersion;
+    const input = finalizeRequest(), before = ledgerEnvelope();
+    state.row.reviewNotes = "concurrent note";
+    await expect(finalizeLocalCupEvidence(input)).rejects.toThrow("native_evidence_stale_sql_row");
+    expect(ledgerEnvelope()).toEqual(before); expect(state.ledgerWrite).not.toHaveBeenCalled();
+    expect(state.writes).toHaveLength(0); expect(state.locks).toHaveLength(0);
+  });
+  it("no-change SQL after a concurrent lease never hides an uncertain fence release", async () => {
+    state.row.zoneGeometryJson = state.zone.polygonJson;
+    state.row.zoneGeometryVersion = state.zone.geometryVersion;
+    const input = finalizeRequest();
+    state.store.failRelease = true;
+    state.transactionHook = () => { state.row.analysisLeaseToken = "concurrent-worker"; };
+    await expect(finalizeLocalCupEvidence(input)).rejects.toMatchObject({
+      blockerCode: "native_rebind_fence_release_deferred", fenceToken: expect.any(String),
+    });
+    expectHeld(); expect(state.writes).toHaveLength(0);
+    expect(state.row.analysisStatus).toBe("pending_review"); expect(state.row.analysisAttempts).toBe(0);
+    expect(state.store.compareAndPut).toHaveBeenCalledTimes(2);
+  });
   it("detector exclusion rejects the stale proof before creating a hold", async () => {
     await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC");
     const input = finalizeRequest(), before = structuredClone(state.row), writes = state.writes.length;

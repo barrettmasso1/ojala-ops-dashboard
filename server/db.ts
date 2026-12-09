@@ -6,7 +6,7 @@ import { NATIVE_LOCAL_PROOF_MODEL, buildNativeAutomaticValidationProof, nativeAu
 import { and, count, desc, eq, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { nativeRebindRowFingerprint, readNativeHistoricalZoneAudit } from "./nativeHistoricalZoneAudit";
 import { PlatformLocalLedgerStore } from "./localCupLedgerStorage";
-import { runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
+import { NativeLedgerFenceHoldError, runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
 import { hashText, type LocalObservation } from "./localCupLedger";
 import { createHash, randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -2930,6 +2930,22 @@ export async function finalizeLocalCupEvidence(input: {
     if (priorAudit && JSON.stringify(priorAudit) !== JSON.stringify(reconstructedAudit)) throw Error("native_evidence_audit_conflict");
     return reconstructed;
   }
+  // A known ineligible or stale SQL row must not create a permanent object hold.
+  // This read is a preflight only; the locked transaction below repeats every
+  // guard because a manager/worker can still win a race after this read.
+  const [ready] = await db.select().from(frigateHandoffVisualEvents).where(and(
+    eq(frigateHandoffVisualEvents.id, input.id), eq(frigateHandoffVisualEvents.storeId, storeId))).limit(1);
+  if (!ready) throw Error("native_evidence_stale_sql_row");
+  const durableReplay = ready.analysisAttempts === 1 && ready.analysisModel === NATIVE_LOCAL_PROOF_MODEL
+    && ["approved_by_ai", "approved_by_manager", "discarded_by_manager"].includes(ready.analysisStatus);
+  if (!durableReplay && nativeRebindRowFingerprint(ready) !== expectedFingerprint) throw Error("native_evidence_stale_sql_row");
+  if (ready.sourceDetail !== input.sourceDetail || ready.imageSha256 !== input.imageSha256
+      || ready.businessDate !== proof.businessDate || ready.cupEventId !== proof.sourceEventId
+      || !ready.imageKey || ready.imageKey !== proof.imageKey) throw Error("native_evidence_proof_binding_mismatch");
+  if (!durableReplay && (ready.analysisStatus !== "pending_review" || ready.analysisAttempts !== 0
+      || ready.reviewedAt !== null || ready.reviewedByUserId !== null
+      || (ready.analysisLeaseToken !== null && ready.analysisLeaseToken !== "")
+      || (ready.analysisLeaseUntil && ready.analysisLeaseUntil > new Date()))) throw Error("native_evidence_finalization_not_ready");
   // Every native finalization entry point comes through this function. A proof
   // already read in JS is not authority: reserve the same object and reconstruct
   // it from the pinned observation before taking the SQL lock. No nested fence.
@@ -2999,6 +3015,10 @@ export async function finalizeLocalCupEvidence(input: {
     throw Error("native_evidence_post_commit_readback_conflict");
   return { rowFingerprint: nativeRebindRowFingerprint(committed), row: transactionRow };
   }, validatePinnedProof);
+  // A concurrent review/lease can make the transaction intentionally return
+  // null. Never lose a retained fence just because no approval was written.
+  if (!result.row && result.objectFence.state === "committed_but_fenced")
+    throw new NativeLedgerFenceHoldError("native_rebind_fence_release_deferred", result.objectFence.fenceToken);
   return result.row ? { ...result.row, nativeObjectFence: result.objectFence, nativeSqlOutcome: result.sqlOutcome } : null;
 }
 
