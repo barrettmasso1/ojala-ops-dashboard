@@ -5,11 +5,15 @@ import { parseStoredHandoffZoneGeometry } from "./handoffZoneGeometry";
 import { analyzeHandoffVisualImage, getHandoffVisualRetryDelayMs } from "./handoffVisualAnalysis";
 import { applyEvidenceOriginPolicy } from "./handoffEvidenceOrigin";
 import { isNativeLocalEvidenceSource } from "./nativeLocalEvidence";
+import { isNativeEvidenceInboxSource } from "./nativeEvidenceInbox";
 
 export type PersistedAnalysisEvent = NonNullable<Awaited<ReturnType<typeof getHandoffVisualEventById>>>;
 
 /** Analysis uses the existing atomic database lease; it never creates a cup count. */
 export async function analyzePersistedHandoffVisual(event: PersistedAnalysisEvent, scope: { storeId: number; cameraName: string }, maxAttempts?: number) {
+  if (isNativeEvidenceInboxSource(event.sourceDetail)) {
+    return { eventId: event.id, status: event.analysisStatus, disposition: "inbox_received_unvalidated" as const, retryable: false };
+  }
   if (isNativeLocalEvidenceSource(event.sourceDetail)) {
     return { eventId: event.id, status: event.analysisStatus, disposition: "native_local_only" as const, retryable: false };
   }

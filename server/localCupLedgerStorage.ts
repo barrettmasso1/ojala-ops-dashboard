@@ -18,6 +18,7 @@ export class LedgerStorageError extends Error {
 }
 export const LOCAL_LEDGER_READ_HOST="d36hbw14aib5lz.cloudfront.net";
 const safeKey=(key:string)=>/^local-cup-ledger\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
+const safeObservationInboxKey=(key:string)=>/^native-evidence-inbox\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\/revision-[1-9]\d*\.json$/.test(key);
 const safeDirectionalKey=(key:string)=>/^directional-handoffs\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
 const safeCounterPickupKey=(key:string)=>/^counter-pickups\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
 const safeComparisonSourcesKey=(key:string)=>/^comparison-sources\/v1\/store-[1-9]\d*\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
@@ -80,12 +81,27 @@ export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
     const data=await p.json() as {url?:string};if(!data.url)throw Error("ledger_storage_presign_missing");
     const conditional:Record<string,string>={"Content-Type":"application/json"};
     conditional[expectedEtag?"If-Match":"If-None-Match"]=expectedEtag??"*";
-    const native=safeKey(key);
+    const native=safeKey(key)||safeObservationInboxKey(key);
     const r=await fetch(native?nativeLedgerCasPutUrl(data.url):safePutUrl(data.url),{method:"PUT",headers:conditional,
       body:text,redirect:"error",signal:AbortSignal.timeout(20000)});
     if(r.status===412||r.status===409)throw new LedgerConflict("concurrent_ledger_update");
     if(!r.ok)throw new LedgerStorageError(`ledger_storage_write_failed_${r.status}`,"object_put",r.status);
     if(native&&(r.status!==200||!strongEtag(r.headers.get("etag"))))throw Error("native_rebind_object_fence_cas_ack_unconfirmed");
+  }
+}
+
+/** Separate private reception store. Callers may only create immutable revisions. */
+export class PlatformNativeEvidenceInboxStore extends PlatformLocalLedgerStore {
+  constructor(private readonly tenantStoreId:number) {
+    super();
+    if(!Number.isSafeInteger(tenantStoreId)||tenantStoreId<1)throw Error("invalid_inbox_tenant");
+  }
+  protected acceptsKey(key:string) {
+    return safeObservationInboxKey(key)&&key.startsWith(`native-evidence-inbox/v1/store-${this.tenantStoreId}/`);
+  }
+  async compareAndPut(key:string,text:string,expectedEtag:string|null) {
+    if(expectedEtag!==null)throw Error("inbox_revisions_are_immutable");
+    return super.compareAndPut(key,text,null);
   }
 }
 

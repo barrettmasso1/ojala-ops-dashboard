@@ -17,12 +17,32 @@ RECEIPT='ojala_local_cup_evidence_receipt_v1'
 
 class PhotoHttp(NativeHttp):
  def _key(self):return super()._key(ORIGIN+'/api/trpc/frigate.submitLocalCupEvidence')
- def capabilities(self):return self._request('GET','frigate.localEvidenceCapabilities')
- def receipt(self,o):return self._request('POST','frigate.localCupEvidenceReceipt',{'apiKey':self._key(),'deviceId':o['deviceId'],'businessDate':o['businessDate'],'observationId':o['observationId']}).get('receipt')
- def send(self,payload):return self._request('POST','frigate.submitLocalCupEvidence',{'apiKey':self._key(),**payload})
+ def capabilities(self):
+  cap=self._request('GET','frigate.localEvidenceCapabilities')
+  self.ingestion_mode=cap.get('durableIngestionProtocol')=='ojala_native_evidence_ingestion_v1'
+  if self.ingestion_mode:
+   from native_inbox import validate_capabilities
+   validate_capabilities(self._request('GET','frigate.evidenceIngestionCapabilities'))
+  return cap
+ def receipt(self,o):
+  if getattr(self,'ingestion_mode',False):
+   require(callable(getattr(self,'inbox_payload_builder',None)),'inbox_local_evidence_builder_required')
+   payload=self.inbox_payload_builder(o);payload.pop('imageDataUrl',None)
+   return self._request('POST','frigate.localCupEvidenceInboxReceipt',{'apiKey':self._key(),**payload,'sourceObservationJson':canonical(o)}).get('receipt')
+  return self._request('POST','frigate.localCupEvidenceReceipt',{'apiKey':self._key(),'deviceId':o['deviceId'],'businessDate':o['businessDate'],'observationId':o['observationId']}).get('receipt')
+ def native_receipt(self,o):
+  return self._request('POST','frigate.localCupEvidenceReceipt',{'apiKey':self._key(),'deviceId':o['deviceId'],'businessDate':o['businessDate'],'observationId':o['observationId']}).get('receipt')
+ def send(self,payload):
+  route='frigate.ingestLocalCupEvidence' if getattr(self,'ingestion_mode',False) else 'frigate.submitLocalCupEvidence'
+  return self._request('POST',route,{'apiKey':self._key(),**payload})
 
 def validate_photo_receipt(r,o,store):
- require(isinstance(r,dict) and r.get('protocol')==RECEIPT,'photo_receipt_protocol')
+ require(isinstance(r,dict) and r.get('protocol') in (RECEIPT,'ojala_native_evidence_inbox_receipt_v1'),'photo_receipt_protocol')
+ if r.get('protocol')=='ojala_native_evidence_inbox_receipt_v1':
+  for k,v in {'status':'recibido_sin_validar','authority':'ingestion_only','automaticValidation':None,'nativeProofCreated':False,
+    'sourceObservationAuthority':'sender_supplied_envelope_only','deferredAnalysisRequested':False}.items():
+   require(r.get(k)==v and type(r.get(k)) is type(v),'photo_receipt_inbox_'+k)
+  require(r.get('sourceObservationSha256')==digest(canonical(o)),'photo_receipt_inbox_payload')
  require(r.get('persisted') is True and r.get('externalAiInvoked') is False and r.get('physicalDeliveryCountCreated') is False and r.get('countsAreSales') is False,'photo_receipt_scope')
  proof=o['sameFrameEvidence']
  expected={'storeId':store,'deviceId':o['deviceId'],'businessDate':o['businessDate'],'cameraName':'handoff','observationId':o['observationId'],'sourceEventId':o['sourceEventId'],'imageSha256':proof['imageSha256'],'capturedAt':proof['capturedAt'],'evidenceOrigin':'verified_snapshot'}
@@ -60,6 +80,10 @@ class PhotoQueue:
   self.db=sqlite3.connect(path,timeout=10);self.db.row_factory=sqlite3.Row
   self.db.execute('PRAGMA journal_mode=WAL');self.db.execute('PRAGMA synchronous=FULL')
   self.db.execute('CREATE TABLE IF NOT EXISTS photos(id TEXT PRIMARY KEY,day TEXT NOT NULL,image_sha TEXT NOT NULL,observation TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,dispatched REAL,absent_reads INTEGER NOT NULL DEFAULT 0,last_error TEXT,receipt TEXT)');self.db.commit()
+  columns={r[1] for r in self.db.execute('PRAGMA table_info(photos)')}
+  for name in ('inbox_pinned','source_excluded'):
+   if name not in columns:self.db.execute('ALTER TABLE photos ADD COLUMN '+name+' INTEGER NOT NULL DEFAULT 0')
+  self.db.commit()
  def close(self):self.db.close()
  def discover(self,observations):
   for o in observations:
@@ -71,7 +95,9 @@ class PhotoQueue:
     status=old['status']
     if excluded and status not in ('acknowledged','delivery_unknown'):status='excluded'
     elif not excluded and status=='excluded':status='queued'
-    with self.db:self.db.execute('UPDATE photos SET observation=?,status=? WHERE id=?',(canonical(o),status,o['observationId']))
+    pinned=o
+    if old['inbox_pinned'] or (old['receipt'] and json.loads(old['receipt']).get('protocol')=='ojala_native_evidence_inbox_receipt_v1'):pinned=json.loads(old['observation'])
+    with self.db:self.db.execute('UPDATE photos SET observation=?,status=?,source_excluded=? WHERE id=?',(canonical(pinned),status,int(bool(excluded)),o['observationId']))
    else:
     with self.db:self.db.execute('INSERT INTO photos(id,day,image_sha,observation,status) VALUES(?,?,?,?,?)',(o['observationId'],o['businessDate'],proof['imageSha256'],canonical(o),'excluded' if excluded else 'queued'))
  def acknowledge(self,o,r,store):
@@ -84,11 +110,14 @@ class PhotoQueue:
    o=json.loads(row['observation']);eid=row['id']
    try:
     caps=transport.capabilities();require(caps.get('protocol')==PROTOCOL and caps.get('scopedByCredential') is True and caps.get('browserRequired') is False and caps.get('externalAiRequired') is False and caps.get('requiresPersistedLocalObservation') is True and caps.get('persistedReadbackRequired') is True,'photo_protocol_not_ready')
+    require(not row['inbox_pinned'] or getattr(transport,'ingestion_mode',False),'photo_protocol_not_ready')
+    if getattr(transport,'ingestion_mode',False):
+     with self.db:self.db.execute('UPDATE photos SET inbox_pinned=1 WHERE id=?',(eid,))
     # Always reconcile by original identity before uploading or retrying.
     receipt=transport.receipt(o)
     if receipt is not None:
      self.acknowledge(o,receipt,config['storeId']);results.append({'id':eid,'status':'acknowledged','uploaded':False});continue
-    if o.get('sourceFalsePositive') or o.get('verification')!='same_frame_local_cv' or o.get('ownerSizeReview',{}).get('label')=='not_cup':
+    if row['source_excluded'] or o.get('sourceFalsePositive') or o.get('verification')!='same_frame_local_cv' or o.get('ownerSizeReview',{}).get('label')=='not_cup':
      with self.db:self.db.execute("UPDATE photos SET status='excluded' WHERE id=?",(eid,))
      results.append({'id':eid,'status':'excluded','uploaded':False});continue
     if row['status']=='delivery_unknown':
@@ -97,9 +126,14 @@ class PhotoQueue:
      with self.db:self.db.execute('UPDATE photos SET status=?,absent_reads=?,last_error=? WHERE id=?',(status,absent,'verified_absence' if settled else 'awaiting_settled_readback',eid))
      results.append({'id':eid,'status':status,'uploaded':False});continue
     payload=build_payload(o)
+    if getattr(transport,'ingestion_mode',False):payload['sourceObservationJson']=canonical(o)
     with self.db:self.db.execute("UPDATE photos SET status='delivery_unknown',attempts=attempts+1,dispatched=?,absent_reads=0 WHERE id=?",(time.time(),eid))
     reply=transport.send(payload);require(reply.get('success') is True,'photo_application_not_confirmed')
-    self.acknowledge(o,reply.get('receipt'),config['storeId']);results.append({'id':eid,'status':'acknowledged','uploaded':True})
+    confirmed=reply.get('receipt')
+    if getattr(transport,'ingestion_mode',False):
+     validate_photo_receipt(confirmed,o,config['storeId'])
+     confirmed=transport.receipt(o)
+    self.acknowledge(o,confirmed,config['storeId']);results.append({'id':eid,'status':'acknowledged','uploaded':True})
    except (SyncError,InvalidEvidence,ValueError,OSError,KeyError) as exc:
     reason=str(exc) if isinstance(exc,(SyncError,InvalidEvidence)) else type(exc).__name__
     if len(reason)>120 or '://' in reason:reason=type(exc).__name__
@@ -115,7 +149,9 @@ class PhotoQueue:
 def acknowledged_observations(root,start_date,device_id):
  with closing(sqlite3.connect((root/'ledger.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
   db.execute('PRAGMA query_only=ON')
-  rows=db.execute("SELECT o.payload FROM observations o JOIN outbox b ON o.id=b.id AND o.revision=b.revision AND o.payload_sha=b.payload_sha WHERE o.day>=? AND b.status='acknowledged' ORDER BY o.day DESC,o.id LIMIT 2001",(start_date,)).fetchall()
+  tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+  inbox=" OR EXISTS (SELECT 1 FROM native_inbox_observations i WHERE i.id=o.id AND i.revision=o.revision AND i.payload_sha=o.payload_sha)" if 'native_inbox_observations' in tables else ''
+  rows=db.execute("SELECT o.payload FROM observations o WHERE o.day>=? AND (EXISTS (SELECT 1 FROM outbox b WHERE o.id=b.id AND o.revision=b.revision AND o.payload_sha=b.payload_sha AND b.status='acknowledged')"+inbox+") ORDER BY o.day DESC,o.id LIMIT 2001",(start_date,)).fetchall()
  require(len(rows)<=2000,'photo_window_overflow_no_truncation')
  result=[json.loads(r[0]) for r in rows]
  require(all(o['deviceId']==device_id and o['cameraName']=='handoff' for o in result),'photo_device_scope')
@@ -127,6 +163,7 @@ def main():
  verify_external(base,root,writable=True,required_bytes=32*1024*1024);root.mkdir(mode=0o700,parents=True,exist_ok=True);require(1<=a.limit<=2,'photo_batch_limit')
  with (root/'worker.lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);q=PhotoQueue(root/'photos.sqlite3');transport=PhotoHttp(c['apiOrigin'],c['machineCredentialFile'],c['storeId']);stop=[False]
+  transport.inbox_payload_builder=lambda o:photo_payload(o,ledger_root,base,c['timezone'])
   from native_photo_validation import AutomaticPhotoValidation
   validation=AutomaticPhotoValidation(q.db)
   def finish(*_):stop[0]=True

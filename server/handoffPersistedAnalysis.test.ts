@@ -46,3 +46,14 @@ describe("persisted visual analysis native exclusion", () => {
     expect(dbMocks.deferHandoffVisualAnalysis).not.toHaveBeenCalled();
   });
 });
+
+
+it("never claims, signs, analyzes or finalizes an ingestion-only inbox photo", async () => {
+  vi.resetAllMocks();
+  await expect(analyzePersistedHandoffVisual({ ...nativeEvent, sourceDetail: "native_evidence_inbox_v1:fixture" } as never,
+    { storeId: 1, cameraName: "handoff" })).resolves.toMatchObject({ disposition: "inbox_received_unvalidated", retryable: false });
+  expect(dbMocks.claimHandoffVisualAnalysis).not.toHaveBeenCalled();
+  expect(dbMocks.finalizeHandoffVisualAnalysis).not.toHaveBeenCalled();
+  expect(storageMocks.storageGetSignedUrl).not.toHaveBeenCalled();
+  expect(visualMocks.analyzeHandoffVisualImage).not.toHaveBeenCalled();
+});

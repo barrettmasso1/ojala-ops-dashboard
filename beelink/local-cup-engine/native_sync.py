@@ -149,6 +149,15 @@ class Sync:
                 status=self.db.execute('SELECT status FROM native_sync WHERE day=?',(day,)).fetchone()[0]
             return {'status':status,'reason':reason,'networkAttempted':True,'blindRetryAllowed':False}
 
+def synchronize_days(sync,ledger,config,days):
+    # Negotiate a separate transport without changing native receipt semantics.
+    cap=sync.transport.capabilities() if config.get('networkEnabled') is True else {}
+    if cap.get('durableIngestionProtocol')=='ojala_native_evidence_ingestion_v1':
+        from native_inbox import InboxBatches
+        receiver=InboxBatches(ledger,config,sync.transport)
+    else:receiver=sync
+    return [{'businessDate':day,**receiver.cycle(day)} for day in days[:14]]
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--config',required=True,type=Path);p.add_argument('--daemon',action='store_true');a=p.parse_args();os.umask(0o077)
     c=json.loads(a.config.read_text());root=Path(c['stateRoot']);sys.path.insert(0,str(Path(c['basePath'])/'manus-bridge'));from package_storage import verify_external
@@ -161,7 +170,10 @@ def main():
             while not stop[0]:
                 verify_external(Path(c['basePath']),root,writable=True,required_bytes=32*1024*1024)
                 days=[r[0] for r in ledger.db.execute('SELECT DISTINCT day FROM observations ORDER BY day DESC')]
-                results=[{'businessDate':day,**sync.cycle(day)} for day in days[:14]]
+                try:
+                    results=synchronize_days(sync,ledger,c,days)
+                except (SyncError,InvalidEvidence) as exc:
+                    results=[{'status':'contract_unavailable','reason':str(exc),'networkAttempted':True}]
                 report={'checkedAt':datetime.now(timezone.utc).isoformat(),'transport':'native_authenticated_api','browserRequired':False,'externalAiRequired':False,'physicalDeliveryCountCreated':False,'deferredHistoricalDays':days[14:],'results':results}
                 atomic(root/'sync-health.json',report)
                 if not a.daemon:print(canonical(report),flush=True);break

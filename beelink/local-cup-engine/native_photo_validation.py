@@ -17,6 +17,7 @@ def validation_state(receipt,observation,store_id):
     validate_photo_receipt(receipt,observation,store_id)
     if receipt.get('analysisStatus') in ('approved_by_manager','discarded_by_manager'):
         return 'preserved_manual'
+    if receipt.get('protocol')=='ojala_native_evidence_inbox_receipt_v1':return 'received_unvalidated'
     assessment=receipt.get('automaticValidation')
     if assessment is None:return None
     require(isinstance(assessment,dict),'auto_validation_format')
@@ -57,7 +58,7 @@ class AutomaticPhotoValidation:
             return {'status':'disabled','networkAttempted':False}
         require(type(limit) is int and 1<=limit<=2,'auto_validation_limit')
         self.seed();results=[]
-        due=self.db.execute("SELECT v.*,p.observation FROM photo_auto_validation v JOIN photos p ON p.id=v.id WHERE v.status IN ('pending','unknown') AND p.status='acknowledged' ORDER BY p.day DESC,v.id LIMIT ?",(limit,)).fetchall()
+        due=self.db.execute("SELECT v.*,p.observation,p.receipt AS upload_receipt,p.source_excluded FROM photo_auto_validation v JOIN photos p ON p.id=v.id WHERE v.status IN ('pending','unknown') AND p.status='acknowledged' ORDER BY p.day DESC,v.id LIMIT ?",(limit,)).fetchall()
         if not due:return {'status':'checked','networkAttempted':False,'states':self.states(),'results':[]}
         try:
             cap=transport.capabilities()
@@ -69,11 +70,16 @@ class AutomaticPhotoValidation:
         for row in due:
             o=json.loads(row['observation']);eid=row['id']
             try:
+                uploaded=json.loads(row['upload_receipt'])
+                if uploaded.get('protocol')=='ojala_native_evidence_inbox_receipt_v1':
+                    state=validation_state(uploaded,o,config['storeId'])
+                    self.record(eid,state,uploaded);results.append({'id':eid,'status':state,'finalizeSent':False});continue
+                read_receipt=getattr(transport,'native_receipt',transport.receipt)
                 # Previously excluded/false-positive observations must never be
                 # silently promoted, even though original photo is preserved.
-                if o.get('sourceFalsePositive') or o.get('verification')!='same_frame_local_cv' or o.get('ownerSizeReview',{}).get('label')=='not_cup':
+                if row['source_excluded'] or o.get('sourceFalsePositive') or o.get('verification')!='same_frame_local_cv' or o.get('ownerSizeReview',{}).get('label')=='not_cup':
                     self.record(eid,'excluded',error='source_not_eligible');results.append({'id':eid,'status':'excluded','finalizeSent':False});continue
-                receipt=transport.receipt(o)
+                receipt=read_receipt(o)
                 require(receipt is not None,'auto_validation_stored_photo_missing')
                 state=validation_state(receipt,o,config['storeId'])
                 if state:
@@ -92,7 +98,7 @@ class AutomaticPhotoValidation:
                 state=validation_state(response.get('receipt'),o,config['storeId'])
                 require(state in ('verified','preserved_manual'),'auto_validation_not_confirmed')
                 # Independent readback, not a response-body-only approval.
-                saved=transport.receipt(o);confirmed=validation_state(saved,o,config['storeId'])
+                saved=read_receipt(o);confirmed=validation_state(saved,o,config['storeId'])
                 require(confirmed in ('verified','preserved_manual'),'auto_validation_not_confirmed')
                 self.record(eid,confirmed,saved);results.append({'id':eid,'status':confirmed,'finalizeSent':True,'readbackVerified':True})
             except (SyncError,InvalidEvidence,OSError,ValueError,KeyError,TypeError) as exc:

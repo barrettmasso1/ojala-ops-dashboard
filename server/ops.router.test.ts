@@ -1,3 +1,5 @@
+const inboxImageMocks = vi.hoisted(() => ({ storeNativeInboxImage: vi.fn() }));
+vi.mock("./nativeInboxImageStorage", () => inboxImageMocks);
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import type { TrpcContext } from "./_core/context";
@@ -2241,4 +2243,68 @@ describe("native local photo API without browser or cloud analysis",()=>{
  it("does not give a receipt on missing persisted image",async()=>{dbMocks.getHandoffVisualEventById.mockResolvedValue({...sample().row,imageKey:null});await expect(appRouter.createCaller(createContext(null)).frigate.submitLocalCupEvidence(sample().input)).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});});
  it("terminal manager review remains untouched on a replay",async()=>{const f=sample();dbMocks.reserveHandoffVisualEvent.mockResolvedValue({event:{...f.row,analysisStatus:"approved_by_manager"},created:false});dbMocks.getHandoffVisualEventById.mockResolvedValue({...f.row,analysisStatus:"approved_by_manager"});const r=await appRouter.createCaller(createContext(null)).frigate.submitLocalCupEvidence(f.input);expect(r.receipt?.analysisStatus).toBe("approved_by_manager");expect(storageMocks.storagePut).not.toHaveBeenCalled();expect(handoffVisualMocks.analyzeHandoffVisualImage).not.toHaveBeenCalled();});
  it("missing capture receipt returns null instead of success",async()=>{dbMocks.getHandoffVisualEventByCapture.mockResolvedValue(null);const f=sample();expect(await appRouter.createCaller(createContext(null)).frigate.localCupEvidenceReceipt({apiKey:f.input.apiKey,deviceId:f.input.deviceId,businessDate:f.input.businessDate,observationId:f.input.observationId})).toEqual({receipt:null});});
+ function inboxSample() {
+  const f=sample();
+  const observation={...f.observation,schema:"ojala_local_cup_observation_v1",enteredHandoffZone:true,
+   size:"unknown",sizeBasis:"local_model_has_no_size_classes",physicalDeliveryConfirmed:false,salesCreated:false};
+  return {...f,input:{...f.input,sourceObservationJson:JSON.stringify(observation)}};
+ }
+ it("advertises independent durable ingestion without claiming automatic validation",async()=>{
+  expect(await appRouter.createCaller(createContext(null)).frigate.evidenceIngestionCapabilities()).toMatchObject({
+   protocol:"ojala_native_evidence_ingestion_v1",authority:"ingestion_only",automaticValidation:false,
+   validationRequiredForReceipt:false,preservesNativeLedgerFences:true,createsPhysicalCounts:false,
+   observationBatchEndpoint:"frigate.ingestLocalCupObservationBatch",photoEndpoint:"frigate.ingestLocalCupEvidence"});
+ });
+ it("advertises independent ingestion to both installed client transports",async()=>{
+  const caller=appRouter.createCaller(createContext(null));
+  expect(await caller.frigate.localLedgerCapabilities()).toMatchObject({durableIngestionProtocol:"ojala_native_evidence_ingestion_v1"});
+  expect(await caller.frigate.localEvidenceCapabilities()).toMatchObject({durableIngestionProtocol:"ojala_native_evidence_ingestion_v1"});
+ });
+ it("reconciles original A with held native ledger without touching it or processing A again",async()=>{
+  const f=inboxSample();localLedgerMocks.readLocalEvidenceObservation.mockRejectedValue(Error("native_rebind_ledger_fenced"));
+  const result=await appRouter.createCaller(createContext(null)).frigate.ingestLocalCupEvidence(f.input);
+  expect(result).toMatchObject({success:true,disposition:"already_persisted",receipt:{eventId:610,authority:"ingestion_only",automaticValidation:null}});
+  expect(localLedgerMocks.readLocalEvidenceObservation).not.toHaveBeenCalled();
+  expect(dbMocks.reserveHandoffVisualEvent).not.toHaveBeenCalled();expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+  expect(storageMocks.storagePut).not.toHaveBeenCalled();expect(inboxImageMocks.storeNativeInboxImage).not.toHaveBeenCalled();
+ });
+ it("reads original A receipt with metadata only while native receipt is held",async()=>{
+  const {imageDataUrl,...input}=inboxSample().input;
+  localLedgerMocks.readLocalEvidenceObservation.mockRejectedValue(Error("native_rebind_ledger_fenced"));
+  const result=await appRouter.createCaller(createContext(null)).frigate.localCupEvidenceInboxReceipt(input);
+  expect(result.receipt).toMatchObject({eventId:610,persisted:true,authority:"ingestion_only"});
+  expect(dbMocks.getHandoffVisualEventByCapture).toHaveBeenCalledWith(expect.objectContaining({storeId:1,cameraName:"handoff"}));
+  expect(localLedgerMocks.readLocalEvidenceObservation).not.toHaveBeenCalled();expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+ });
+ it("ingests a new photo independently of active zone and native ledger finalization",async()=>{
+  const f=inboxSample();const {validateNativeInboxEnvelope}=await import("./nativeEvidenceInbox");
+  const envelope=validateNativeInboxEnvelope(f.input,storeOne.timezone);
+  const row={...f.row,sourceDetail:envelope.sourceDetail};
+  dbMocks.getHandoffVisualEventByCapture.mockResolvedValueOnce(null);
+  dbMocks.reserveHandoffVisualEvent.mockResolvedValueOnce({event:{...row,imageKey:null},created:true});
+  dbMocks.attachHandoffVisualImage.mockResolvedValueOnce(row);dbMocks.getHandoffVisualEventById.mockResolvedValueOnce(row);
+  inboxImageMocks.storeNativeInboxImage.mockResolvedValueOnce({key:row.imageKey});
+  const result=await appRouter.createCaller(createContext(null)).frigate.ingestLocalCupEvidence(f.input);
+  expect(result).toMatchObject({success:true,receipt:{eventId:610,analysisStatus:"pending_review",automaticValidation:null}});
+  expect(inboxImageMocks.storeNativeInboxImage).toHaveBeenCalledOnce();
+  expect(dbMocks.attachHandoffVisualImage).toHaveBeenCalledWith(expect.objectContaining({expectedIdentity:expect.objectContaining({sourceDetail:envelope.sourceDetail,imageSha256:f.row.imageSha256})}));
+  expect(dbMocks.getActiveHandoffCameraZone).not.toHaveBeenCalled();expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+  expect(localLedgerMocks.readLocalEvidenceObservation).not.toHaveBeenCalled();expect(handoffVisualMocks.analyzeHandoffVisualImage).not.toHaveBeenCalled();
+ });
+ it("does not attach or issue an ACK when storage readback was not confirmed",async()=>{
+  const f=inboxSample();const {validateNativeInboxEnvelope}=await import("./nativeEvidenceInbox");
+  const envelope=validateNativeInboxEnvelope(f.input,storeOne.timezone);
+  dbMocks.getHandoffVisualEventByCapture.mockResolvedValue(null);
+  dbMocks.reserveHandoffVisualEvent.mockResolvedValueOnce({event:{...f.row,imageKey:null,sourceDetail:envelope.sourceDetail},created:true});
+  inboxImageMocks.storeNativeInboxImage.mockRejectedValueOnce(Error("inbox_image_storage_persistence_unconfirmed"));
+  await expect(appRouter.createCaller(createContext(null)).frigate.ingestLocalCupEvidence(f.input)).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});
+  expect(dbMocks.attachHandoffVisualImage).not.toHaveBeenCalled();expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+ });
+ it("rejects unauthorized inbox writes and reads before data access",async()=>{
+  const f=inboxSample(),caller=appRouter.createCaller(createContext(null));const {imageDataUrl,...identity}=f.input;
+  await expect(caller.frigate.ingestLocalCupEvidence({...f.input,apiKey:"invalid-inbox-key"})).rejects.toMatchObject({code:"UNAUTHORIZED"});
+  await expect(caller.frigate.localCupEvidenceInboxReceipt({...identity,apiKey:"invalid-inbox-key"})).rejects.toMatchObject({code:"UNAUTHORIZED"});
+  expect(dbMocks.getHandoffVisualEventByCapture).not.toHaveBeenCalled();expect(dbMocks.reserveHandoffVisualEvent).not.toHaveBeenCalled();
+ });
+
 });

@@ -1,0 +1,56 @@
+# Recepción independiente de evidencia nativa
+
+Este cambio permite conservar nuevas fotografías y revisiones del dispositivo aunque la validación del ledger nativo anterior tenga un `serverFence` retenido. La recepción nueva tiene autoridad `ingestion_only` y estado `recibido_sin_validar`. No adelanta el ledger nativo, crea pruebas de CV, ejecuta IA ni genera conteos físicos, ventas o revisiones humanas.
+
+## Rutas y acuses
+
+`frigate.evidenceIngestionCapabilities` anuncia el protocolo `ojala_native_evidence_ingestion_v1`. Las capacidades antiguas `frigate.localLedgerCapabilities` y `frigate.localEvidenceCapabilities` añaden `durableIngestionProtocol` con ese valor. Los trabajadores seleccionan la nueva vía solo después de verificar las capacidades. Conservan el protocolo anterior cuando el servidor no anuncia el nuevo.
+
+Todas las rutas de datos usan la credencial de máquina existente. La tienda se resuelve en el servidor; el cliente no elige el tenant. Las rutas conservan el límite de autenticación existente.
+
+- `frigate.ingestLocalCupObservationBatch` recibe `{apiKey, sequence, documentJson, documentSha256}`. Conserva una revisión completa e inmutable en el namespace privado `native-evidence-inbox/v1/store-{id}/{device}/{day}/revision-{sequence}.json`. Su acuse usa `ojala_native_observation_inbox_receipt_v1`.
+- `frigate.localCupObservationInboxReceipt` recibe solo `{apiKey, deviceId, businessDate, sequence, documentSha256}`. Lee esa revisión exacta; no escribe ni recibe el documento otra vez.
+- `frigate.ingestLocalCupEvidence` recibe el sobre fotográfico nativo existente más `sourceObservationJson`. Valida la identidad, fecha local, captura, prueba de normalización y SHA-256 del JPEG. Su acuse usa `ojala_native_evidence_inbox_receipt_v1`.
+- `frigate.localCupEvidenceInboxReceipt` recibe el mismo sobre sin `imageDataUrl`. Concilia la identidad original con dos lecturas SQL y no necesita leer el ledger retenido.
+
+El lote contiene afirmaciones del emisor, no validación nativa. La fotografía fija el SHA-256 de los bytes exactos de `sourceObservationJson`. Una clasificación posterior se recibe como una nueva revisión del lote; no cambia el sobre fijado de una foto ya enviada.
+
+## Persistencia y privacidad
+
+Los documentos utilizan el adaptador de almacenamiento oficial Forge/S3, limitado a la tienda y a operaciones de creación condicional. Una revisión existente nunca se actualiza. El acuse exige ETag fuerte y lectura del objeto completo con la identidad exacta.
+
+El JPEG usa una clave determinista que incluye tienda, evento y SHA-256 completo. El PUT directo firmado de S3 lleva `If-None-Match: *`. Un HTTP 409/412 solo permite leer y verificar el objeto; nunca confirma por sí mismo la recepción. Antes de adjuntar la clave a SQL se verifica el contenido mediante GET privado y SHA-256. No hay almacenamiento de producción en filesystem ni modificación del helper genérico `storagePut`.
+
+La unión de imagen y fila SQL es condicional a identidad, imagen vacía, estado pendiente, cero intentos y ausencia de revisión o lease. La lectura posterior debe coincidir. Una fila nativa original que ya tiene imagen se devuelve sin reprocesarla ni modificar sus decisiones.
+
+El proxy público rechaza tanto `native-evidence-inbox` como `native-evidence-inbox-images`. La bandeja autenticada existente mantiene la autorización por tienda y firma privada de las imágenes. Los procesadores genéricos de IA, sus claims y finalizers excluyen expresamente el origen inbox.
+
+## Cliente de la mini PC
+
+Se modifican `native_sync.py`, `native_photos.py` y `native_photo_validation.py`; se añade `native_inbox.py`. No hay nuevo daemon, planificador o servicio web. Los auxiliares no deben ejecutarse dentro del proyecto WebDev.
+
+`native_inbox_batches` y `native_inbox_observations` guardan las revisiones y acuses en el SQLite local existente. No marcan como confirmado el outbox nativo ni cambian `native_sync`. Las fotos se descubren también desde revisiones admitidas por inbox, sin depender del ACK de un ledger retenido.
+
+La cola fotográfica añade dos columnas locales, `inbox_pinned` y `source_excluded`. Fija el sobre original antes de consultar o enviar por inbox. Mantiene por separado las exclusiones posteriores y no degrada una foto fijada a la ruta antigua. Una respuesta perdida se concilia por acuse de metadatos, sin reenviar el JPEG. El replay solo se admite tras dos lecturas de ausencia, un período de 120 segundos y un máximo de tres intentos. Los errores de lectura no cuentan como ausencia. HTTP 401/403 conserva un hold de autorización; no se borra para activar esta vía.
+
+La validación automática mantiene su ruta original para acuses antiguos. Los acuses inbox terminan como `received_unvalidated`; nunca disparan `finalizeLocalCupEvidence`.
+
+## Activación en el equipo instalado
+
+Publicar primero el checkpoint del proyecto original en el mismo sitio, conservando visibilidad y configuración. Verificar las tres capacidades públicas desde una vía autorizada. Una respuesta 403 es un bloqueo de acceso; no acredita ausencia de la ruta y no autoriza cambiar de dominio, identidad o controles.
+
+Después, el operador que ya administra Beelink debe detener brevemente los dos trabajadores existentes mediante su mecanismo instalado. Debe conservar copia privada del código y respaldos SQLite coherentes de ledger y fotos, incluidos sus WAL según el mecanismo de backup usado. Instalar juntos los cuatro archivos de ejecución indicados arriba, sin sustituir configuraciones, claves, imágenes, sidecars, calibraciones ni modelos. Conservar los archivos de hold. Reiniciar únicamente los servicios existentes mediante su configuración actual.
+
+No cambiar `networkEnabled`, credenciales, endpoints de binding de credenciales ni holds como parte de la copia de código. Si el envío ya está habilitado, la selección del protocolo es automática cuando el servidor anuncia las capacidades. Si está deshabilitado o retenido por autorización, sigue así hasta corregir el motivo por una vía soportada.
+
+## Aceptación con datos reales
+
+Esperar un evento real posterior a la publicación y a la instalación. Debe recibirse la revisión nueva y luego su fotografía con acuses inbox del mismo tenant/dispositivo/fecha. Consultar el acuse de metadatos nuevamente y comprobar una sola fila en la bandeja autenticada tras recargar. Verificar que la foto carga por la ruta privada existente. Conservar los hashes de los ledgers retenidos antes y después, sin liberarlos.
+
+Ese resultado acredita recepción. La validación y la clasificación de tamaños permanecen separadas. El panel de detector que depende del ledger nativo no incorpora automáticamente las afirmaciones nuevas del inbox. No convertir fotos, tracks, ACK o etiquetas en vasos físicos únicos. No usar evidencia sintética en producción ni reejecutar migraciones para esta entrega.
+
+## Validación del código
+
+Las pruebas del cliente se ejecutan desde una copia externa con `python3 -m unittest discover -v`, sin ejecutar `main`, daemons, cámara, configuración instalada ni red real. Las pruebas web usan Vitest con credenciales de producción eliminadas del entorno. También se comprueban TypeScript y el build de frontend/backend.
+
+Las pruebas de almacenamiento usan respuestas de red simuladas para comprobar el contrato Forge/S3. No sustituyen la aceptación del runtime publicado y del almacenamiento real. El ensayo aislado anterior probó el fallo tras A y su fence, el replay idempotente de A, y la recepción por HTTP de B y una C creada después del bloqueo, con DB y objetos exclusivos de prueba. Ese entorno y sus holds se conservan por separado.

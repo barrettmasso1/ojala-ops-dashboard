@@ -1,6 +1,7 @@
 import { parseAutoCupSizes, automaticDescriptionView, summarizeCameraSizes } from "../shared/autoCupSizes";
 import { describeCameraCups, encodeCupReviewNotes, parseCupReviewNotes, preserveDescriptionsWithNote, validateCupDescriptions, type CupDescription } from "../shared/cupDescriptions";
 import { DEFERRED_SOURCE_PREFIX, MAX_DEFERRED_ANALYSIS_ATTEMPTS } from "./handoffDurableReceipt";
+import { NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX } from "./nativeEvidenceInbox";
 import { NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX, isNativeLocalEvidenceSource } from "./nativeLocalEvidence";
 import { NATIVE_LOCAL_PROOF_MODEL, buildNativeAutomaticValidationProof, nativeAutomaticValidationView, parseNativeAutomaticValidationProof, type NativeAutomaticValidationProof } from "./nativeLocalEvidence";
 import { and, count, desc, eq, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
@@ -3125,6 +3126,7 @@ export async function attachHandoffVisualImage(input: {
   storeId: number;
   imageKey: string;
   imageMimeType: string;
+  expectedIdentity?: {imageSha256:string;captureMetadataJson:string;sourceDetail:string;businessDate:string;cameraName:string;cupEventId:string};
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -3140,10 +3142,27 @@ export async function attachHandoffVisualImage(input: {
     .where(and(
       eq(frigateHandoffVisualEvents.id, input.id),
       eq(frigateHandoffVisualEvents.storeId, requireStoreId(input.storeId)),
+      or(isNull(frigateHandoffVisualEvents.imageKey),eq(frigateHandoffVisualEvents.imageKey,"")),
+      eq(frigateHandoffVisualEvents.analysisStatus,"pending_review"),
+      eq(frigateHandoffVisualEvents.analysisAttempts,0),
+      isNull(frigateHandoffVisualEvents.reviewedAt),
+      isNull(frigateHandoffVisualEvents.reviewedByUserId),
+      or(isNull(frigateHandoffVisualEvents.analysisLeaseToken),eq(frigateHandoffVisualEvents.analysisLeaseToken,"")),
+      or(isNull(frigateHandoffVisualEvents.analysisLeaseUntil),lte(frigateHandoffVisualEvents.analysisLeaseUntil,new Date())),
+      ...(input.expectedIdentity ? [
+        eq(frigateHandoffVisualEvents.imageSha256,input.expectedIdentity.imageSha256),
+        eq(frigateHandoffVisualEvents.captureMetadataJson,input.expectedIdentity.captureMetadataJson),
+        eq(frigateHandoffVisualEvents.sourceDetail,input.expectedIdentity.sourceDetail),
+        eq(frigateHandoffVisualEvents.businessDate,input.expectedIdentity.businessDate),
+        eq(frigateHandoffVisualEvents.cameraName,input.expectedIdentity.cameraName),
+        eq(frigateHandoffVisualEvents.cupEventId,input.expectedIdentity.cupEventId),
+      ] : []),
     ));
 
   const event = await getHandoffVisualEventById(input);
   if (!event) throw new Error("Handoff visual event was not found in this store");
+  if(event.imageKey!==input.imageKey || event.imageMimeType!==input.imageMimeType)throw Error("handoff_image_attach_conflict");
+  if(input.expectedIdentity && Object.entries(input.expectedIdentity).some(([key,value])=>(event as Record<string,unknown>)[key]!==value))throw Error("handoff_image_identity_changed");
   return event;
 }
 
@@ -3172,6 +3191,7 @@ export async function claimHandoffVisualAnalysis(input: { id: number; storeId: n
       eq(frigateHandoffVisualEvents.storeId, requireStoreId(input.storeId)),
       eq(frigateHandoffVisualEvents.analysisStatus, "pending_review"),
       sql`LEFT(${frigateHandoffVisualEvents.sourceDetail}, ${NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX.length}) <> ${NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX}`,
+      sql`LEFT(${frigateHandoffVisualEvents.sourceDetail}, ${NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX.length}) <> ${NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX}`,
       ...(input.maxAttempts ? [sql`${frigateHandoffVisualEvents.analysisAttempts} < ${input.maxAttempts}`, isNull(frigateHandoffVisualEvents.reviewedAt), sql`LEFT(${frigateHandoffVisualEvents.sourceDetail}, ${DEFERRED_SOURCE_PREFIX.length}) = ${DEFERRED_SOURCE_PREFIX}`] : []),
       isNotNull(frigateHandoffVisualEvents.imageKey),
       or(isNull(frigateHandoffVisualEvents.analysisLeaseUntil), lte(frigateHandoffVisualEvents.analysisLeaseUntil, now)),
@@ -3219,6 +3239,7 @@ export async function finalizeHandoffVisualAnalysis(input: {
       eq(frigateHandoffVisualEvents.storeId, requireStoreId(input.storeId)),
       eq(frigateHandoffVisualEvents.analysisStatus, "pending_review"),
       sql`LEFT(${frigateHandoffVisualEvents.sourceDetail}, ${NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX.length}) <> ${NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX}`,
+      sql`LEFT(${frigateHandoffVisualEvents.sourceDetail}, ${NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX.length}) <> ${NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX}`,
       eq(frigateHandoffVisualEvents.analysisLeaseToken, input.analysisLeaseToken),
     ));
 
@@ -3251,6 +3272,7 @@ export async function deferHandoffVisualAnalysis(input: {
       eq(frigateHandoffVisualEvents.storeId, requireStoreId(input.storeId)),
       eq(frigateHandoffVisualEvents.analysisStatus, "pending_review"),
       sql`LEFT(${frigateHandoffVisualEvents.sourceDetail}, ${NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX.length}) <> ${NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX}`,
+      sql`LEFT(${frigateHandoffVisualEvents.sourceDetail}, ${NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX.length}) <> ${NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX}`,
       eq(frigateHandoffVisualEvents.analysisLeaseToken, input.analysisLeaseToken),
     ));
 

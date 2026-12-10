@@ -1,10 +1,13 @@
+import { storeNativeInboxImage } from "./nativeInboxImageStorage";
 import { readShiftCupCounts, saveShiftCupCounts, ShiftCupCountConflict, validateShiftCupDate } from "./shiftCupCounts";
 import { glassDayView, glassRecordSchema, saveGlassObservation } from "./glassObservations";
 import counterSizeCalibration from "./counterSizeCalibration.json";
+import { ingestNativeEvidenceInbox, isNativeEvidenceInboxSource, NativeEvidenceInboxError, nativeEvidenceInboxInput, nativeEvidenceInboxReceiptInput, readNativeEvidenceInboxReceipt } from "./nativeEvidenceInbox";
+import { ingestNativeObservationInbox, NativeObservationInboxError, nativeObservationInboxInput, nativeObservationInboxReceiptInput, readNativeObservationInboxReceipt } from "./nativeObservationInbox";
 import {NATIVE_EVIDENCE_PROTOCOL,NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,NATIVE_LOCAL_PROOF_MODEL,nativeEvidenceIdentity,nativeEvidenceUpload,requireEvidenceObservation,validateNativeEvidence,localEvidenceSource,nativeEvidenceReceipt,isNativeLocalEvidenceSource,buildNativeAutomaticValidationProof} from "./nativeLocalEvidence";
 import { LOCAL_LEDGER_PROTOCOL, localLedgerInputSchema, parseLocalLedger } from "./localCupLedger";
 import { localLedgerRouteFailure } from "./localLedgerRouteErrors";
-import { PlatformGlassStore, PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
+import { PlatformNativeEvidenceInboxStore, PlatformGlassStore, PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
 import { DIRECTIONAL_HANDOFF_PROTOCOL, DIRECTIONAL_HANDOFF_RECEIPT_PROTOCOL, directionalHandoffInputSchema, readDirectionalHandoffReceipt, readDirectionalHandoffs, saveDirectionalHandoffs } from "./directionalHandoff";
 import { NativeLedgerFenceHoldError } from "./localCupLedgerObjectFence";
 import { COUNTER_PICKUP_PROTOCOL, COUNTER_PICKUP_RECEIPT_PROTOCOL, counterPickupInputSchema, readCounterPickupReceipt, readCounterPickups, saveCounterPickups, type CounterPickupPhotoReader } from "./counterPickups";
@@ -455,15 +458,18 @@ async function processHandoffVisualEvent(input: {
   requiredSourceDetail?: string;
 }) {
   const nativeOnly = isNativeLocalEvidenceSource(input.sourceDetail);
-  if (nativeOnly && (input.requiredSourceDetail !== input.sourceDetail || input.deferAnalysis !== true)) {
-    throw new TRPCError({ code: "CONFLICT", message: "Native local evidence cannot enter visual analysis" });
+  const inboxOnly = isNativeEvidenceInboxSource(input.sourceDetail);
+  if ((nativeOnly || inboxOnly) && (input.requiredSourceDetail !== input.sourceDetail || input.deferAnalysis !== true)) {
+    throw new TRPCError({ code: "CONFLICT", message: nativeOnly
+      ? "Native local evidence cannot enter visual analysis"
+      : "Inbox evidence cannot enter visual analysis" });
   }
   const decoded = decodeHandoffImageDataUrl(input.imageDataUrl);
   if (decoded.checksum !== input.metadata.imageSha256) {
     throw new Error("Capture metadata image_sha256 does not match the submitted image");
   }
   const businessDate = getBusinessDate(input.metadata.capturedAt, input.storeTimeZone);
-  const activeZone = await getActiveHandoffCameraZone({ storeId: input.storeId, cameraName: input.metadata.camera });
+  const activeZone = inboxOnly ? null : await getActiveHandoffCameraZone({ storeId: input.storeId, cameraName: input.metadata.camera });
   const reserved = await reserveHandoffVisualEvent({
     storeId: input.storeId,
     businessDate,
@@ -481,6 +487,9 @@ async function processHandoffVisualEvent(input: {
   });
   let event = reserved.event;
   if(input.requiredSourceDetail!==undefined && event.sourceDetail!==input.requiredSourceDetail)throw new TRPCError({code:"CONFLICT",message:"Native photo source conflicts with existing evidence"});
+  if (isNativeEvidenceInboxSource(event.sourceDetail) && (!inboxOnly || input.requiredSourceDetail !== event.sourceDetail)) {
+    throw new TRPCError({ code: "CONFLICT", message: "Inbox evidence requires its ingestion-only route" });
+  }
 
   // The store/camera/event tuple identifies a capture. A retry must preserve
   // its original identity and provenance; reusing an ID across capture origins
@@ -499,7 +508,7 @@ async function processHandoffVisualEvent(input: {
     return { eventId: event.id, status: event.analysisStatus, disposition: "already_processed" as const, retryable: false };
   }
 
-  if (!nativeOnly && !reserved.created && input.metadata.normalizationAudit && event.captureMetadataJson) {
+  if (!nativeOnly && !inboxOnly && !reserved.created && input.metadata.normalizationAudit && event.captureMetadataJson) {
     const corrected = metadataWithNormalizationAudit(event.captureMetadataJson,
       handoffCaptureMetadataJson(input.metadata), input.metadata.normalizationAudit);
     if (corrected) {
@@ -521,10 +530,10 @@ async function processHandoffVisualEvent(input: {
   }
 
   if (!event.imageKey) {
-    const storagePrefix = event.evidenceOrigin === "recording_extracted_frame"
-      ? "frigate-handoff-recovery"
-      : "frigate-handoff-verified";
-    const uploaded = await storagePut(
+    const storagePrefix = inboxOnly ? "native-evidence-inbox-images"
+      : event.evidenceOrigin === "recording_extracted_frame" ? "frigate-handoff-recovery" : "frigate-handoff-verified";
+    const uploaded = inboxOnly ? await storeNativeInboxImage({ storeId: input.storeId,
+      cupEventId: input.metadata.cupEventId, imageSha256: decoded.checksum, bytes: decoded.buffer }) : await storagePut(
       `${storagePrefix}/store-${input.storeId}/${input.metadata.camera}/${input.metadata.cupEventId}-${decoded.checksum.slice(0, 16)}.${handoffImageExtension(decoded.mimeType)}`,
       decoded.buffer,
       decoded.mimeType,
@@ -534,7 +543,21 @@ async function processHandoffVisualEvent(input: {
       storeId: input.storeId,
       imageKey: uploaded.key,
       imageMimeType: decoded.mimeType,
+      expectedIdentity: {
+        imageSha256: event.imageSha256!,
+        captureMetadataJson: event.captureMetadataJson!,
+        sourceDetail: event.sourceDetail ?? "",
+        businessDate: event.businessDate,
+        cameraName: event.cameraName,
+        cupEventId: event.cupEventId,
+      },
     });
+  }
+
+  // Inbox is a receipt-only boundary. Server zone configuration, native CV
+  // certification and AI decisions must not become prerequisites or side effects.
+  if (inboxOnly) {
+    return { eventId: event.id, status: event.analysisStatus, disposition: "evidence_persisted" as const, retryable: false };
   }
 
   if (!event.zoneId || !event.zoneGeometryVersion || !event.zoneGeometryJson) {
@@ -975,6 +998,7 @@ export const appRouter = router({
       }),
     localLedgerCapabilities: publicProcedure.query(() => ({
       protocol: LOCAL_LEDGER_PROTOCOL, externalAiRequired: false, browserRequired: false,
+      durableIngestionProtocol: "ojala_native_evidence_ingestion_v1",
       sizeClassificationProtocol: "ojala_reference_sizes_v1", sizeAssignmentsRequireLocalCalibration: true,
       counterSizeCalibrationSha256: counterSizeCalibration.modelSha256,
       counterSizeClassificationProtocol: "ojala_counter_references_v1",
@@ -997,6 +1021,58 @@ export const appRouter = router({
         try{return await saveLocalLedger(new PlatformLocalLedgerStore(),parsed,store.id,store.timezone);}
         catch(error){
           throw new TRPCError(localLedgerRouteFailure(error,"submit"));
+        }
+      }),
+    evidenceIngestionCapabilities: publicProcedure.query(() => ({
+      protocol: "ojala_native_evidence_ingestion_v1", credentialScoped: true, browserRequired: false,
+      externalAiRequired: false, persistedReadbackRequired: true, validationRequiredForReceipt: false,
+      preservesNativeLedgerFences: true, createsPhysicalCounts: false, createsSales: false,
+      observationBatchEndpoint: "frigate.ingestLocalCupObservationBatch",
+      observationReceiptEndpoint: "frigate.localCupObservationInboxReceipt",
+      observationReceiptProtocol: "ojala_native_observation_inbox_receipt_v1",
+      photoEndpoint: "frigate.ingestLocalCupEvidence",
+      photoReceiptEndpoint: "frigate.localCupEvidenceInboxReceipt",
+      photoReceiptProtocol: "ojala_native_evidence_inbox_receipt_v1",
+      authority: "ingestion_only", automaticValidation: false,
+    })),
+    localCupObservationInboxReceipt: publicProcedure.input(nativeObservationInboxReceiptInput).mutation(async ({ ctx, input }) => {
+      const clientKey = credentialClientKey(ctx.req); enforceCredentialRateLimit("frigate", clientKey);
+      const store = await resolveFrigateStore(input.apiKey);
+      if (!store) { recordCredentialFailure("frigate", clientKey); throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorized" }); }
+      clearCredentialFailures("frigate", clientKey);
+      try {
+        return { receipt: await readNativeObservationInboxReceipt(new PlatformNativeEvidenceInboxStore(store.id), {
+          storeId: store.id, deviceId: input.deviceId, businessDate: input.businessDate,
+          sequence: input.sequence, documentSha256: input.documentSha256,
+        }, store.timezone) };
+      } catch (error) {
+        if (error instanceof NativeObservationInboxError) throw new TRPCError({ code: error.code, message: error.message });
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Observation inbox readback unavailable; no receipt confirmed" });
+      }
+    }),
+    ingestLocalCupObservationBatch: publicProcedure
+      .input(nativeObservationInboxInput)
+      .mutation(async ({ ctx, input }) => {
+        const clientKey = credentialClientKey(ctx.req);
+        enforceCredentialRateLimit("frigate", clientKey);
+        const store = await resolveFrigateStore(input.apiKey);
+        if (!store) {
+          recordCredentialFailure("frigate", clientKey);
+          throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorized" });
+        }
+        clearCredentialFailures("frigate", clientKey);
+        try {
+          return await ingestNativeObservationInbox(new PlatformNativeEvidenceInboxStore(store.id), {
+            sequence: input.sequence,
+            documentJson: input.documentJson,
+            documentSha256: input.documentSha256,
+          }, store);
+        } catch (error) {
+          if (error instanceof NativeObservationInboxError) {
+            throw new TRPCError({ code: error.code, message: error.message });
+          }
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR",
+            message: "Observation inbox persistence was not confirmed; no receipt issued" });
         }
       }),
     localCupLedgerReceipt: publicProcedure
@@ -1121,7 +1197,50 @@ export const appRouter = router({
           throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Counter pickup receipt is not available" });
         }
       }),
-    localEvidenceCapabilities: publicProcedure.query(()=>({protocol:NATIVE_EVIDENCE_PROTOCOL,receiptProtocol:"ojala_local_cup_evidence_receipt_v1",automaticValidationProtocol:NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,validationBlockerProtocol:"ojala_local_validation_blocker_v1",objectFenceProtocol:"ojala_local_ledger_object_fence_v1",finalizationObjectFenceRequired:true,analysisModel:NATIVE_LOCAL_PROOF_MODEL,finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,scopedByCredential:true,credentialScoped:true,browserRequired:false,externalAiRequired:false,requiresPersistedLocalObservation:true,persistedReadbackRequired:true,source:"verified_snapshot",createsPhysicalCounts:false})),
+    localEvidenceCapabilities: publicProcedure.query(()=>({protocol:NATIVE_EVIDENCE_PROTOCOL,durableIngestionProtocol:"ojala_native_evidence_ingestion_v1",receiptProtocol:"ojala_local_cup_evidence_receipt_v1",automaticValidationProtocol:NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,validationBlockerProtocol:"ojala_local_validation_blocker_v1",objectFenceProtocol:"ojala_local_ledger_object_fence_v1",finalizationObjectFenceRequired:true,analysisModel:NATIVE_LOCAL_PROOF_MODEL,finalizeEndpoint:"frigate.finalizeLocalCupEvidence",finalizeRequired:true,humanApprovalRequired:false,scopedByCredential:true,credentialScoped:true,browserRequired:false,externalAiRequired:false,requiresPersistedLocalObservation:true,persistedReadbackRequired:true,source:"verified_snapshot",createsPhysicalCounts:false})),
+    localCupEvidenceInboxReceipt: publicProcedure.input(nativeEvidenceInboxReceiptInput).mutation(async ({ ctx, input }) => {
+      const clientKey = credentialClientKey(ctx.req); enforceCredentialRateLimit("frigate", clientKey);
+      const store = await resolveFrigateStore(input.apiKey);
+      if (!store) { recordCredentialFailure("frigate", clientKey); throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorized" }); }
+      clearCredentialFailures("frigate", clientKey);
+      try {
+        return { receipt: await readNativeEvidenceInboxReceipt(input, store, {
+          readCapture: getHandoffVisualEventByCapture, readById: getHandoffVisualEventById,
+        }) };
+      } catch (error) {
+        if (error instanceof NativeEvidenceInboxError) throw new TRPCError({ code: error.code, message: error.message });
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Inbox SQL receipt readback unavailable" });
+      }
+    }),
+    ingestLocalCupEvidence: publicProcedure.input(nativeEvidenceInboxInput).mutation(async ({ ctx, input }) => {
+      const clientKey = credentialClientKey(ctx.req);
+      enforceCredentialRateLimit("frigate", clientKey);
+      const store = await resolveFrigateStore(input.apiKey);
+      if (!store) {
+        recordCredentialFailure("frigate", clientKey);
+        throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorized" });
+      }
+      clearCredentialFailures("frigate", clientKey);
+      // Sender observation is an envelope, never a ledger read or CV authority.
+      // This route has no daily stored-ledger check, fence or finalization call.
+      try {
+        return await ingestNativeEvidenceInbox(input, store, {
+          readCapture: getHandoffVisualEventByCapture,
+          readById: getHandoffVisualEventById,
+          process: processHandoffVisualEvent,
+        });
+      } catch (error) {
+        if (error instanceof NativeEvidenceInboxError) {
+          throw new TRPCError({ code: error.code, message: error.message });
+        }
+        if (error instanceof TRPCError) throw error;
+        const message = error instanceof Error ? error.message : "inbox_storage_unavailable";
+        const conflict = /conflict|already reserved|identity|provenance|changed/i.test(message);
+        throw new TRPCError({ code: conflict ? "CONFLICT" : "INTERNAL_SERVER_ERROR",
+          message: conflict ? "Inbox capture identity or provenance conflicts with existing evidence"
+            : "Inbox persistence was not confirmed; no receipt issued" });
+      }
+    }),
     submitLocalCupEvidence: publicProcedure.input(nativeEvidenceUpload.extend({apiKey:z.string().min(1).max(2048)})).mutation(async({ctx,input})=>{
       const clientKey=credentialClientKey(ctx.req);enforceCredentialRateLimit("frigate",clientKey);
       const store=await resolveFrigateStore(input.apiKey);
@@ -1238,8 +1357,8 @@ export const appRouter = router({
           throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorized" });
         }
         clearCredentialFailures("frigate", clientKey);
-        if (isNativeLocalEvidenceSource(input.sourceDetail)) {
-          throw new TRPCError({ code: "CONFLICT", message: "Native local evidence requires its credential-scoped route" });
+        if (isNativeLocalEvidenceSource(input.sourceDetail) || isNativeEvidenceInboxSource(input.sourceDetail)) {
+          throw new TRPCError({ code: "CONFLICT", message: "Local evidence requires its credential-scoped route" });
         }
 
         const metadata = parseHandoffCaptureMetadata({
