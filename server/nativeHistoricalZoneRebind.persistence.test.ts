@@ -140,8 +140,9 @@ describe("historical native transaction persistence", () => {
     expect(Object.keys(state.writes[0]).sort()).toEqual(["zoneId", "zoneGeometryVersion", "zoneGeometryJson", "analysisEvidenceJson", "updatedAt"].sort());
     for (const [key, value] of Object.entries(before)) if (!["zoneId", "zoneGeometryVersion", "zoneGeometryJson", "analysisEvidenceJson"].includes(key)) expect(state.row[key]).toEqual(value);
     expect(result.audit?.entries[0]).toMatchObject({ administratorUserId: 99, before: { geometryVersion: 1 }, after: { geometryVersion: 2 } });
-    expect(state.ledgerWrite).toHaveBeenCalledTimes(2);
-    const [acquire, release] = state.ledgerWrite.mock.calls;
+    expect(state.ledgerWrite).toHaveBeenCalledTimes(3);
+    const [acquire, guard, release] = state.ledgerWrite.mock.calls;
+    expect(guard[1]).toBe(acquire[1]); expect(guard[2]).toBe(`"${hashText(acquire[1])}"`);
     expect(acquire[2]).toBe(originalEtag); expect(release[2]).toBe(`"${hashText(acquire[1])}"`);
     expect(JSON.parse(acquire[1]).serverFence).toMatchObject({ state: "held", token: result.objectFence.fenceToken });
     expect(JSON.parse(release[1]).serverFence).toMatchObject({ state: "released", token: result.objectFence.fenceToken });
@@ -155,7 +156,7 @@ describe("historical native transaction persistence", () => {
   it("lost-response replay rereads ledger and returns same durable audit without a second write", async () => {
     const input = request(), first = await commitNativeHistoricalPhotoZoneRebind(actor, input, "UTC"), again = await commitNativeHistoricalPhotoZoneRebind(actor, input, "UTC");
     expect(again.disposition).toBe("already_repaired"); expect(again.audit).toEqual(first.audit); expect(state.writes).toHaveLength(1);
-    expect(state.ledgerRead).not.toHaveBeenCalled(); expect(state.store.read).toHaveBeenCalledTimes(8); expect(state.ledgerWrite).toHaveBeenCalledTimes(4);
+    expect(state.ledgerRead).not.toHaveBeenCalled(); expect(state.store.read).toHaveBeenCalledTimes(12); expect(state.ledgerWrite).toHaveBeenCalledTimes(6);
     expect(again.objectFence.state).toBe("released"); expect(again.objectFence.fenceToken).not.toBe(first.objectFence.fenceToken); expectLedgerPreserved(fixtureLedger());
   });
   it("a lost-response retry rejects any later preserved timestamp change", async () => {
@@ -180,17 +181,17 @@ describe("historical native transaction persistence", () => {
   it("ineligible ledger cannot authorize commit even with exact tokens and retains acquired hold", async () => {
     const input = request(), before = structuredClone(state.row), text = JSON.stringify(fixtureLedger({ ...f.observation, verification: "detector_rejected", sourceFalsePositive: true }));
     state.store.current = { text, etag: `"${hashText(text)}"` };
-    await expectUnconfirmedRepair(input); expect(state.writes).toHaveLength(0); expect(state.row).toEqual(before); expect(state.ledgerWrite).toHaveBeenCalledTimes(1);
+    await expectUnconfirmedRepair(input); expect(state.writes).toHaveLength(0); expect(state.row).toEqual(before); expect(state.ledgerWrite).toHaveBeenCalledTimes(2);
   });
   it("failed exact readback rolls back snapshot and audit together", async () => {
     const input = request(), before = structuredClone(state.row); state.corruptReadback = true;
-    await expectUnconfirmedRepair(input); expect(state.row).toEqual(before); expect(state.writes).toHaveLength(0); expect(state.ledgerWrite).toHaveBeenCalledTimes(1);
+    await expectUnconfirmedRepair(input); expect(state.row).toEqual(before); expect(state.writes).toHaveLength(0); expect(state.ledgerWrite).toHaveBeenCalledTimes(2);
   });
-  it("no affected row never issues a positive receipt", async () => { const before = structuredClone(state.row); state.affected = 0; await expectUnconfirmedRepair(request()); expect(state.writes).toHaveLength(0); expect(state.row).toEqual(before); expect(state.ledgerWrite).toHaveBeenCalledTimes(1); });
+  it("no affected row never issues a positive receipt", async () => { const before = structuredClone(state.row); state.affected = 0; await expectUnconfirmedRepair(request()); expect(state.writes).toHaveLength(0); expect(state.row).toEqual(before); expect(state.ledgerWrite).toHaveBeenCalledTimes(2); });
   it("commit changes only ledger fence via CAS; preview never writes and neither uses network/media/AI", async () => {
     const before = fixtureLedger();
     await previewNativeHistoricalPhotoZoneRebind(actor, { deviceId: f.deviceId, eventIds: [123] }, "UTC"); expect(state.ledgerWrite).not.toHaveBeenCalled();
-    await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC"); expect(state.ledgerWrite).toHaveBeenCalledTimes(2); expectLedgerPreserved(before);
+    await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC"); expect(state.ledgerWrite).toHaveBeenCalledTimes(3); expectLedgerPreserved(before);
     for (const spy of [state.upload, state.ai, state.fetch]) expect(spy).not.toHaveBeenCalled();
   });
   it("adapter without server-owned capability blocks preview/commit before ledger access or SQL", async () => {
@@ -210,7 +211,7 @@ describe("durable audit survives existing native finalization", () => {
     expect(saved).toMatchObject({ nativeSqlOutcome: "committed_readback_confirmed", nativeObjectFence: { state: "released" } });
     expect(JSON.parse(saved!.analysisEvidenceJson!).ledgerVersionBinding).toMatchObject({
       fenceToken: saved!.nativeObjectFence.fenceToken, observationId: f.observationId, sequence: 1, recordRevision: 1 });
-    expect(state.ledgerWrite).toHaveBeenCalledTimes(4); expectLedgerPreserved(fixtureLedger());
+    expect(state.ledgerWrite).toHaveBeenCalledTimes(6); expectLedgerPreserved(fixtureLedger());
     for (const key of ["captureMetadataJson", "sourceDetail", "imageKey", "imageSha256", "capturedAt", "receivedAt", "zoneGeometryJson", "reviewNotes"]) expect((saved as any)[key]).toEqual(before[key]);
     state.row.analysisStatus = "approved_by_manager"; state.row.reviewedAt = f.now; state.row.reviewedByUserId = 99;
     expect(nativeEvidenceReceipt(state.row, f.observation, 1)?.historicalZoneRebindAudit).toEqual(audit);
@@ -303,7 +304,7 @@ describe("direct native finalizer self-fence regressions", () => {
     });
     expectHeld(); expect(state.writes).toHaveLength(0);
     expect(state.row.analysisStatus).toBe("pending_review"); expect(state.row.analysisAttempts).toBe(0);
-    expect(state.store.compareAndPut).toHaveBeenCalledTimes(2);
+    expect(state.store.compareAndPut).toHaveBeenCalledTimes(3);
   });
   it("detector exclusion rejects the stale proof before creating a hold", async () => {
     await commitNativeHistoricalPhotoZoneRebind(actor, request(), "UTC");
@@ -357,6 +358,32 @@ describe("direct native finalizer self-fence regressions", () => {
     await expect(finalizeLocalCupEvidence(input)).rejects.toThrow("ledger_fenced");
     expect(state.writes).toHaveLength(writes + 1); expect(state.ledgerWrite.mock.calls).toHaveLength(calls); expect(state.row).toEqual(persisted);
     expectHeld(); expectLedgerPreserved(ledgerBefore);
+  });
+});
+
+describe("native mutators revalidate origin AFTER acquiring SQL locks", () => {
+  it.each(["historical_rebind", "finalize"])("%s rejects cached held read after origin changed to cancelled", async mode => {
+    if (mode === "finalize") {
+      state.row.zoneGeometryJson = state.zone.polygonJson;
+      state.row.zoneGeometryVersion = state.zone.geometryVersion;
+    }
+    const input = mode === "finalize" ? finalizeRequest() : request(), before = structuredClone(state.row);
+    state.transactionHook = async () => {
+      const held = { ...state.store.current }, envelope = JSON.parse(held.text);
+      // Simulate cancellation winning the SAME row lock while this old handle
+      // waits. GET is deliberately stale; only origin If-Match can reject it.
+      const text = JSON.stringify({ ...envelope, serverFence: { ...envelope.serverFence, state: "cancelled", sqlOutcome: "indeterminate" } });
+      state.store.current = { text, etag: `"${hashText(text)}"` };
+      state.store.read.mockImplementation(async () => ({ ...held }));
+    };
+    const operation = mode === "finalize"
+      ? finalizeLocalCupEvidence(input as ReturnType<typeof finalizeRequest>)
+      : commitNativeHistoricalPhotoZoneRebind(actor, input as ReturnType<typeof request>, "UTC");
+    await expect(operation).rejects.toThrow("sql_outcome_unconfirmed_fenced");
+    expect(state.writes).toHaveLength(0); expect(state.row).toEqual(before);
+    expect(state.locks).toContain("row:update");
+    expect(JSON.parse(state.store.current.text).serverFence.state).toBe("cancelled");
+    expect(state.ledgerWrite).toHaveBeenCalledTimes(2); // acquisition + rejected no-op origin CAS.
   });
 });
 

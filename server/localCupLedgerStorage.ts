@@ -21,6 +21,7 @@ const safeKey=(key:string)=>/^local-cup-ledger\/v1\/store-[1-9]\d*\/[a-f0-9-]{36
 const safeObservationInboxKey=(key:string)=>/^native-evidence-inbox\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\/revision-[1-9]\d*\.json$/.test(key);
 const safeDirectionalKey=(key:string)=>/^directional-handoffs\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
 const safeCounterPickupKey=(key:string)=>/^counter-pickups\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
+const safeFenceCancellationKey=(key:string)=>/^private\/native-fence-cancellations\/v1\/store-1\/[a-f0-9-]{36}\/[a-f0-9]{64}\.json$/.test(key);
 const safeComparisonSourcesKey=(key:string)=>/^comparison-sources\/v1\/store-[1-9]\d*\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
 const strongEtag=(value:string|null)=>Boolean(value&&/^"[\x21\x23-\x7e\x80-\xff]+"$/.test(value));
 const validateUrl=(raw:string,allowLedgerReadHost:boolean)=>{
@@ -81,7 +82,7 @@ export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
     const data=await p.json() as {url?:string};if(!data.url)throw Error("ledger_storage_presign_missing");
     const conditional:Record<string,string>={"Content-Type":"application/json"};
     conditional[expectedEtag?"If-Match":"If-None-Match"]=expectedEtag??"*";
-    const native=safeKey(key)||safeObservationInboxKey(key);
+    const native=safeKey(key)||safeObservationInboxKey(key)||safeFenceCancellationKey(key);
     const r=await fetch(native?nativeLedgerCasPutUrl(data.url):safePutUrl(data.url),{method:"PUT",headers:conditional,
       body:text,redirect:"error",signal:AbortSignal.timeout(20000)});
     if(r.status===412||r.status===409)throw new LedgerConflict("concurrent_ledger_update");
@@ -101,6 +102,22 @@ export class PlatformNativeEvidenceInboxStore extends PlatformLocalLedgerStore {
   }
   async compareAndPut(key:string,text:string,expectedEtag:string|null) {
     if(expectedEtag!==null)throw Error("inbox_revisions_are_immutable");
+    return super.compareAndPut(key,text,null);
+  }
+}
+
+/** Server-only, tenant-1 private backups. Never overwrite, publish or return URLs.
+ * The cancellation service additionally requires exact GET readback after ACK. */
+export class PlatformNativeFenceCancellationBackupStore extends PlatformLocalLedgerStore {
+  constructor(private readonly tenantStoreId:number) {
+    super();
+    if(tenantStoreId!==1)throw Error("native_cancellation_tenant_not_allowed");
+  }
+  protected acceptsKey(key:string) {
+    return this.tenantStoreId===1&&safeFenceCancellationKey(key);
+  }
+  async compareAndPut(key:string,text:string,expectedEtag:string|null) {
+    if(expectedEtag!==null)throw Error("native_cancellation_backup_immutable");
     return super.compareAndPut(key,text,null);
   }
 }
@@ -255,6 +272,7 @@ export async function readLocalEvidenceObservation(store:LocalLedgerBlobStore,st
  if(!/^[a-f0-9]{64}$/.test(observationId))throw Error("invalid_observation_id");
  const actual=await store.read(ledgerStorageKey(storeId,deviceId,day));if(!actual)return null;
  const checked=checkStored(JSON.parse(actual.text),storeId,deviceId,day,timeZone);
+ if(checked.stored.serverFence?.state==="cancelled")throw Error("native_rebind_ledger_cancelled");
  return checked.parsed.observations.find(o=>o.observationId===observationId)??null;
 }
 

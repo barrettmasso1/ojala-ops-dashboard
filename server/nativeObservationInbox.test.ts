@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashText, LOCAL_LEDGER_PROTOCOL, type LocalObservation } from "./localCupLedger";
-import { LedgerConflict, type BlobRead, type LocalLedgerBlobStore } from "./localCupLedgerStorage";
+import { LedgerConflict, LedgerStorageError, type BlobRead, type LocalLedgerBlobStore } from "./localCupLedgerStorage";
 import {
   ingestNativeObservationInbox,
   readNativeObservationInboxReceipt,
@@ -386,6 +386,26 @@ describe("exact revision metadata-only receipt", () => {
   it("does not convert read failure into absence", async () => {
     const store = new MemoryStore(); store.read = async () => { throw Error("fixture GET403"); };
     await expect(readNativeObservationInboxReceipt(store, scope(), TENANT.timezone)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+  });
+  it.each([
+    [new LedgerStorageError("ledger_storage_read_failed_403", "object_get", 403), "stage=object_get; blocker=ledger_storage_read_failed; upstream_status=403"],
+    [Error("Storage signed URL failed (403): secret-body https://secret.invalid/?token=private"), "stage=presign_get; blocker=storage_signed_url_request_failed; upstream_status=403"],
+  ])("returns only allowlisted stage/status for failed read %j, never absence or raw secrets", async (failure, diagnostic) => {
+    const store = new MemoryStore(); store.read = async () => { throw failure; };
+    let caught: any;
+    try { await readNativeObservationInboxReceipt(store, scope(), TENANT.timezone); }
+    catch (error) { caught = error; }
+    expect(caught).toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+    expect(caught.message).toContain(diagnostic);
+    expect(caught.message).not.toMatch(/secret-body|secret\.invalid|token=private/);
+    expect(store.calls).toEqual([]);
+  });
+  it("keeps post-create GET403 unconfirmed and reports object_get without another PUT", async () => {
+    const store = new MemoryStore();
+    store.readHook = () => { throw new LedgerStorageError("ledger_storage_read_failed_403", "object_get", 403); };
+    await expect(ingest(store)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR",
+      message: "Observation inbox readback unavailable; no receipt confirmed [stage=object_get; blocker=ledger_storage_read_failed; upstream_status=403]" });
+    expect(store.calls.map(call => call.type)).toEqual(["put", "read"]);
   });
   it("rejects a mismatched hash rather than echoing a requested receipt", async () => {
     const store = new MemoryStore(); await ingest(store);

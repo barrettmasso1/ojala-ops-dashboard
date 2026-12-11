@@ -1,0 +1,52 @@
+{
+  "routes": [
+    {
+      "path": "/"
+    },
+    {
+      "path": "/staff-login"
+    },
+    {
+      "path": "/portal"
+    },
+    {
+      "path": "/portal/opening"
+    },
+    {
+      "path": "/portal/closing"
+    },
+    {
+      "path": "/portal/inventory"
+    },
+    {
+      "path": "/dashboard/inventory"
+    },
+    {
+      "path": "/dashboard/store"
+    },
+    {
+      "path": "/dashboard/time-book"
+    },
+    {
+      "path": "/dashboard/forms"
+    },
+    {
+      "path": "/dashboard/history"
+    },
+    {
+      "path": "/dashboard/handoff-review"
+    },
+    {
+      "path": "/dashboard/demo-barrett"
+    },
+    {
+      "path": "/dashboard/analysis"
+    },
+    {
+      "path": "/dashboard"
+    },
+    {
+      "path": "/cookbook"
+    }
+  ]
+}

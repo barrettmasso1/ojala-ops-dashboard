@@ -3,7 +3,7 @@ Imported by the installed workers only. No scheduler, credentials or networking
 are enabled by importing this module. Receipts never certify CV or cup counts.
 """
 from __future__ import annotations
-import json,time
+import json,re,time
 from ledger import canonical,digest,require,parse_aware,InvalidEvidence
 from native_sync import build_document,SyncError
 
@@ -69,9 +69,17 @@ class InboxBatches:
         try:
             validate_capabilities(self.transport._request('GET','frigate.evidenceIngestionCapabilities'))
             # Even a first dispatch reconciles the exact revision first. No daily latest pointer.
-            receipt=self.transport._request('POST','frigate.localCupObservationInboxReceipt',{
-                'apiKey':self.transport._key(),'deviceId':self.config['deviceId'],'businessDate':day,
-                'sequence':seq,'documentSha256':row['document_sha']}).get('receipt')
+            try:
+                receipt=self.transport._request('POST','frigate.localCupObservationInboxReceipt',{
+                    'apiKey':self.transport._key(),'deviceId':self.config['deviceId'],'businessDate':day,
+                    'sequence':seq,'documentSha256':row['document_sha']}).get('receipt')
+            except SyncError as exc:
+                # A 5xx is not verified absence. Only a never-dispatched, pinned
+                # revision may try the negotiated origin's conditional create.
+                # The durable dispatch marker below closes this path before I/O.
+                if not (row['status']=='pending' and row['attempts']==0 and row['dispatched'] is None
+                    and re.fullmatch(r'http_5[0-9]{2}',str(exc))):raise
+                receipt=None
             if receipt is None and row['status']=='unknown':
                 missing=row['absent_reads']+1
                 settled=row['dispatched'] is not None and time.time()-row['dispatched']>=120 and missing>=2
@@ -100,7 +108,7 @@ class InboxBatches:
             reason=str(exc) if isinstance(exc,(SyncError,InvalidEvidence)) else type(exc).__name__
             if len(reason)>120 or '://' in reason:reason=type(exc).__name__
             dispatched=self.db.execute('SELECT dispatched FROM native_inbox_batches WHERE day=? AND sequence=?',(day,seq)).fetchone()[0]
-            status='blocked' if reason in ('http_301','http_302','http_303','http_307','http_308','http_400','http_401','http_403','http_404','http_405','http_409','inbox_protocol_not_ready') or reason.startswith('inbox_receipt_') or reason.startswith('inbox_capability_') else 'unknown' if dispatched is not None else 'pending'
+            status='blocked' if reason in ('http_301','http_302','http_303','http_307','http_308','http_400','http_401','http_403','http_404','http_405','http_409','inbox_protocol_not_ready') or reason.startswith('inbox_receipt_') or reason.startswith('inbox_capability_') else 'unknown' if dispatched is not None or row['status']=='unknown' else 'pending'
             with self.db:self.db.execute('UPDATE native_inbox_batches SET status=?,last_error=? WHERE day=? AND sequence=?',(status,reason,day,seq))
             return {'status':'authorization_hold' if reason in ('http_401','http_403') else status,'reason':reason,
                 'networkAttempted':True,'blindRetryAllowed':False,'nativeLedgerAdvanced':False}

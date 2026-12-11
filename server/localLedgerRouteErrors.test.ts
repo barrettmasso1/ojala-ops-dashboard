@@ -9,6 +9,18 @@ describe("native ledger fence API errors", () => {
     expect(failure.message).toContain("No receipt confirmed");
     expect(failure).not.toHaveProperty("receipt");
   });
+  it.each(["submit", "receipt"] as const)("reports terminal cancellation explicitly for %s without an ACK", operation => {
+    const failure = localLedgerRouteFailure(new Error("native_rebind_ledger_cancelled"), operation);
+    expect(failure.code).toBe("CONFLICT");
+    expect(failure.message).toMatch(/^native_rebind_ledger_cancelled:/);
+    expect(failure.message).toContain("No receipt confirmed");
+    expect(failure).not.toHaveProperty("receipt");
+    expect(localLedgerFailureDiagnostic(new Error("native_rebind_ledger_cancelled"))).toEqual({
+      stage: "object_fence", blockerCode: "native_rebind_ledger_cancelled",
+    });
+    expect(localLedgerRouteFailure(new Error("native_rebind_ledger_cancelled SECRET"), operation).message).not.toContain("SECRET");
+    expect(localLedgerRouteFailure(new Error("native_rebind_ledger_cancelled SECRET"), operation).code).toBe("INTERNAL_SERVER_ERROR");
+  });
   it.each(["submit", "receipt"] as const)("does not leak arbitrary storage exception text for %s", operation => {
     const failure = localLedgerRouteFailure(new Error("https://private.invalid/?secret=DO_NOT_ECHO"), operation);
     expect(failure.code).toBe("INTERNAL_SERVER_ERROR");

@@ -3,7 +3,7 @@ import { frigateCameraZones, frigateHandoffVisualEvents } from "../drizzle/schem
 import { getDb } from "./db";
 import { PlatformLocalLedgerStore, readLocalEvidenceObservation, requireLocalLedgerObjectFenceCapabilities } from "./localCupLedgerStorage";
 import { hashText } from "./localCupLedger";
-import { runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
+import { assertNativeLedgerFenceStillOwned, runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
 import { nativeEvidenceReceipt } from "./nativeLocalEvidence";
 import { NATIVE_HISTORICAL_REBIND_PROTOCOL, nativeRebindPreservedStateFingerprint, nativeRebindRowFingerprint, readNativeHistoricalZoneAudit } from "./nativeHistoricalZoneAudit";
 import {
@@ -77,6 +77,7 @@ export async function commitNativeHistoricalPhotoZoneRebind(actor: Actor, input:
     if (!zone) throw Error("native_rebind_active_zone_required");
     const [row] = await tx.select().from(frigateHandoffVisualEvents).where(eventWhere(input.eventId, actor.storeId)).limit(1).for("update");
     if (!row) throw Error("native_rebind_row_unavailable");
+    await assertNativeLedgerFenceStillOwned(handle);
     if (row.businessDate !== input.businessDate || nativeRebindObservationId(row) !== input.observationId) throw Error("native_rebind_identity_mismatch");
     const now = new Date();
     const plan = planNativeHistoricalZoneRebind({ row, zone, observation, deviceId: input.deviceId, timeZone, now });

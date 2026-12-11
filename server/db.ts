@@ -7,7 +7,7 @@ import { NATIVE_LOCAL_PROOF_MODEL, buildNativeAutomaticValidationProof, nativeAu
 import { and, count, desc, eq, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { nativeRebindRowFingerprint, readNativeHistoricalZoneAudit } from "./nativeHistoricalZoneAudit";
 import { PlatformLocalLedgerStore } from "./localCupLedgerStorage";
-import { NativeLedgerFenceHoldError, runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
+import { assertNativeLedgerFenceStillOwned, NativeLedgerFenceHoldError, runWithNativeLedgerObjectFence } from "./localCupLedgerObjectFence";
 import { hashText, type LocalObservation } from "./localCupLedger";
 import { createHash, randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -2963,6 +2963,7 @@ export async function finalizeLocalCupEvidence(input: {
     const where = and(eq(frigateHandoffVisualEvents.id, input.id), eq(frigateHandoffVisualEvents.storeId, storeId));
     const [current] = await tx.select().from(frigateHandoffVisualEvents).where(where).limit(1).for("update");
     if (!current) throw new Error("Handoff visual event was not found in this store");
+    await assertNativeLedgerFenceStillOwned(handle);
     if (current.sourceDetail !== input.sourceDetail || current.imageSha256 !== input.imageSha256) throw Error("native_evidence_identity_mismatch");
     // Server-owned audit is reread and bound to the current immutable capture
     // and exact snapshot. Strict proof schema accepts this one optional field,

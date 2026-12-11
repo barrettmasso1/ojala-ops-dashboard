@@ -27,13 +27,16 @@ def batch_receipt(e):
  'receivedAt':datetime.now(timezone.utc).isoformat(),'payloadAuthority':'sender_supplied_claims_only',
  'nativeLedgerAdvanced':False,'nativeProofCreated':False,'externalAiInvoked':False,'physicalDeliveryCountCreated':False,'countsAreSales':False}
 class BatchHttp:
- def __init__(self):self.calls=[];self.saved={};self.posts=0;self.fail=None;self.keys=0;self.after_send=None
+ def __init__(self):self.calls=[];self.saved={};self.posts=0;self.fail=None;self.keys=0;self.after_send=None;self.receipt_errors=[]
  def _key(self):self.keys+=1;return 'unit-test-not-real'
  def _request(self,method,route,payload=None):
   self.calls.append((method,route,copy.deepcopy(payload)))
   if route.endswith('Capabilities'):return capabilities()
   if self.fail in ('http_401','http_403','http_302'):raise SyncError(self.fail)
   if route.endswith('InboxReceipt'):
+   if self.receipt_errors:
+    error=self.receipt_errors.pop(0)
+    if error is not None:raise SyncError(error)
    if self.fail=='read_unavailable':raise SyncError('http_503')
    return {'receipt':copy.deepcopy(self.saved.get((payload['businessDate'],payload['sequence'])))}
   assert route=='frigate.ingestLocalCupObservationBatch'
@@ -64,7 +67,44 @@ class InboxBatchTests(unittest.TestCase):
  def test_unchanged_revision_no_resend(self):self.cycle();self.cycle();self.assertEqual(self.api.posts,1)
  def test_restart_keeps_revision(self):self.cycle();self.q=InboxBatches(self.l,self.c,self.api);self.cycle();self.assertEqual(self.api.posts,1)
  def test_preexisting_exact_receipt_zero_uploads(self):
-  row=self.q.prepare(DAY);e={'sequence':1,'documentJson':row['document_json'],'documentSha256':row['document_sha']};self.api.saved[(DAY,1)]=batch_receipt(e);self.cycle();self.assertEqual(self.api.posts,0)
+  row=self.q.prepare(DAY);e={'sequence':1,'documentJson':row['document_json'],'documentSha256':row['document_sha']};self.api.saved[(DAY,1)]=batch_receipt(e)
+  self.assertEqual(self.cycle()['status'],'received_unvalidated');self.assertEqual(self.api.posts,0);self.assertEqual(self.state()['attempts'],0);self.assertIsNone(self.state()['dispatched'])
+ def test_pre_receipt_500_never_dispatched_creates_once_with_exact_readback(self):
+  row=self.q.prepare(DAY);self.api.receipt_errors=['http_500']
+  self.assertEqual(self.cycle()['status'],'received_unvalidated');self.assertEqual(self.api.posts,1)
+  sent=[p for _,r,p in self.api.calls if r=='frigate.ingestLocalCupObservationBatch'][0]
+  self.assertEqual(sent,{'apiKey':'unit-test-not-real','sequence':row['sequence'],'documentJson':row['document_json'],'documentSha256':row['document_sha']})
+  reads=[p for _,r,p in self.api.calls if r.endswith('InboxReceipt')]
+  self.assertEqual(len(reads),2);self.assertEqual(reads[0],reads[1]);self.assertEqual(self.state()['attempts'],1);self.assertEqual(self.state()['absent_reads'],0)
+  self.cycle();self.assertEqual(self.api.posts,1)
+ def test_pre_receipt_5xx_uncertain_write_never_reuses_first_dispatch_exception(self):
+  self.api.receipt_errors=['http_500'];self.api.fail='timeout_after'
+  self.assertEqual(self.cycle()['status'],'unknown');before=self.state();self.l.put(track(2))
+  self.api.fail='read_unavailable'
+  self.assertEqual(self.cycle()['status'],'unknown');self.assertEqual(self.cycle()['status'],'unknown')
+  self.assertEqual(self.api.posts,1);self.assertEqual(self.state()['absent_reads'],0);self.assertIsNone(self.state()['receipt'])
+  self.assertEqual(self.state()['document_json'],before['document_json']);self.assertEqual(self.state()['document_sha'],before['document_sha'])
+  self.api.fail=None;self.assertEqual(self.cycle()['status'],'received_unvalidated');self.assertEqual(self.api.posts,1)
+  self.assertEqual(self.l.db.execute('SELECT count(*) FROM native_inbox_observations').fetchone()[0],1)
+ def test_pre_receipt_5xx_crash_after_persist_restart_never_duplicates(self):
+  self.api.receipt_errors=['http_500']
+  def crash():raise SystemExit('simulated crash after server persistence')
+  self.api.after_send=crash
+  with self.assertRaises(SystemExit):self.cycle()
+  self.l.close();self.l=Ledger(self.root/'ledger.sqlite3');self.q=InboxBatches(self.l,self.c,self.api)
+  self.assertEqual(self.state()['status'],'unknown');self.assertEqual(self.state()['attempts'],1);self.assertIsNotNone(self.state()['dispatched'])
+  self.api.after_send=None;self.api.fail='read_unavailable';self.assertEqual(self.cycle()['status'],'unknown');self.assertEqual(self.api.posts,1)
+  self.api.fail=None;self.assertEqual(self.cycle()['status'],'received_unvalidated');self.assertEqual(self.api.posts,1)
+ def test_pre_receipt_5xx_dispatch_marker_committed_before_mutation_io(self):
+  original=self.api._request;self.api.receipt_errors=['http_500']
+  def request(method,route,payload=None):
+   if route=='frigate.ingestLocalCupObservationBatch':raise SystemExit('simulated crash before mutation I/O')
+   return original(method,route,payload)
+  with patch.object(self.api,'_request',side_effect=request):
+   with self.assertRaises(SystemExit):self.cycle()
+  self.l.close();self.l=Ledger(self.root/'ledger.sqlite3');self.q=InboxBatches(self.l,self.c,self.api)
+  self.assertEqual(self.state()['status'],'unknown');self.assertEqual(self.state()['attempts'],1);self.assertIsNotNone(self.state()['dispatched'])
+  self.api.fail='read_unavailable';self.cycle();self.assertEqual(self.api.posts,0);self.assertEqual(self.state()['absent_reads'],0)
  def test_timeout_after_persist_reconciles_without_upload(self):
   self.api.fail='timeout_after';self.assertEqual(self.cycle()['status'],'unknown');self.api.fail=None;self.assertEqual(self.cycle()['status'],'received_unvalidated');self.assertEqual(self.api.posts,1)
  def test_unknown_does_not_resend_on_first_absence(self):
@@ -73,17 +113,72 @@ class InboxBatchTests(unittest.TestCase):
   self.api.fail='timeout_before';self.cycle();self.api.fail=None
   with patch('native_inbox.time.time',return_value=time.time()+121):self.cycle();self.cycle()
   self.assertEqual(self.api.posts,1);self.assertEqual(self.state()['status'],'pending');self.cycle();self.assertEqual(self.api.posts,2)
+ def test_pre_receipt_500_two_absences_do_not_bypass_120_second_wait(self):
+  now=time.time();self.api.receipt_errors=['http_500'];self.api.fail='timeout_before'
+  with patch('native_inbox.time.time',return_value=now):self.cycle()
+  self.api.fail=None
+  with patch('native_inbox.time.time',return_value=now+119):
+   self.cycle();self.cycle();self.assertEqual(self.state()['status'],'unknown');self.assertEqual(self.api.posts,1)
+  with patch('native_inbox.time.time',return_value=now+120):
+   self.cycle();self.assertEqual(self.state()['status'],'pending');self.assertEqual(self.api.posts,1)
+   self.cycle();self.assertEqual(self.api.posts,2)
+ def test_pre_receipt_500_full_retry_lifecycle_stops_at_three_attempts(self):
+  now=time.time();self.api.receipt_errors=['http_500'];self.api.fail='timeout_before'
+  with patch('native_inbox.time.time',return_value=now):self.cycle()
+  for attempt in (1,2,3):
+   with patch('native_inbox.time.time',return_value=now+121*attempt):
+    self.api.fail=None;self.cycle();self.assertEqual(self.state()['status'],'unknown');self.assertEqual(self.api.posts,attempt)
+    self.cycle();self.assertEqual(self.state()['status'],'blocked' if attempt==3 else 'pending')
+    self.api.fail='timeout_before';self.cycle();self.assertEqual(self.api.posts,min(attempt+1,3))
+  self.assertEqual(self.state()['attempts'],3);n=len(self.api.calls);self.cycle();self.assertEqual(len(self.api.calls),n)
  def test_three_attempt_limit(self):
   self.api.fail='timeout_before';self.cycle();self.l.db.execute('UPDATE native_inbox_batches SET attempts=3,dispatched=?',(time.time()-121,));self.l.db.commit();self.api.fail=None;self.cycle();self.cycle();self.assertEqual(self.state()['status'],'blocked');self.cycle();self.assertEqual(self.api.posts,1)
  def test_401_holds_all_days(self):
   self.api.fail='http_401';self.assertEqual(self.cycle()['status'],'authorization_hold');n=len(self.api.calls);self.assertFalse(self.q.cycle('2026-10-23')['networkAttempted']);self.assertEqual(len(self.api.calls),n)
+ def test_pre_receipt_403_holds_all_days_without_dispatch(self):
+  self.api.receipt_errors=['http_403'];self.assertEqual(self.cycle()['status'],'authorization_hold')
+  self.assertEqual(self.api.posts,0);self.assertEqual(self.state()['attempts'],0);self.assertIsNone(self.state()['dispatched']);self.assertEqual(self.state()['absent_reads'],0)
+  n=len(self.api.calls);self.assertEqual(self.cycle()['status'],'authorization_hold');self.assertEqual(self.q.cycle('2026-10-23')['status'],'authorization_hold');self.assertEqual(len(self.api.calls),n)
+ def test_access_denied_and_uncertain_read_are_not_absence_or_first_dispatch(self):
+  for error in ('AccessDenied','network_or_response_uncertain','http_404','http_409','http_500AccessDenied'):
+   with self.subTest(error=error):
+    self.l.db.execute('DELETE FROM native_inbox_batches');self.l.db.commit();self.api.receipt_errors=[error]
+    self.cycle();self.assertEqual(self.api.posts,0);self.assertEqual(self.state()['attempts'],0);self.assertEqual(self.state()['absent_reads'],0)
+ def test_dispatched_pending_retry_cannot_use_5xx_first_dispatch_exception(self):
+  self.api.fail='timeout_before';self.cycle();self.api.fail=None
+  with patch('native_inbox.time.time',return_value=time.time()+121):self.cycle();self.cycle()
+  self.assertEqual(self.state()['status'],'pending');self.api.receipt_errors=['http_500']
+  self.assertEqual(self.cycle()['status'],'unknown');self.assertEqual(self.api.posts,1);self.assertEqual(self.state()['attempts'],1)
+ def test_unknown_without_dispatch_marker_cannot_use_5xx_first_dispatch_exception(self):
+  self.q.prepare(DAY);self.l.db.execute("UPDATE native_inbox_batches SET status='unknown'");self.l.db.commit();self.api.receipt_errors=['http_500']*3
+  for _ in range(3):self.assertEqual(self.cycle()['status'],'unknown')
+  self.assertEqual(self.api.posts,0);self.assertEqual(self.state()['attempts'],0);self.assertEqual(self.state()['absent_reads'],0)
+ def test_prior_attempt_without_dispatch_marker_cannot_use_5xx_first_dispatch_exception(self):
+  self.q.prepare(DAY);self.l.db.execute('UPDATE native_inbox_batches SET attempts=1');self.l.db.commit();self.api.receipt_errors=['http_500']
+  self.cycle();self.assertEqual(self.api.posts,0);self.assertEqual(self.state()['attempts'],1)
  def test_prior_403_hold_is_not_bypassed(self):
   native=Sync(self.l,self.c,self.api);native.prepare(DAY);self.l.db.execute("UPDATE native_sync SET status='blocked',last_error='http_403'");self.l.db.commit();self.assertFalse(self.cycle()['networkAttempted']);self.assertEqual(self.api.calls,[])
  def test_wrong_scope_never_admitted(self):
   row=self.q.prepare(DAY);e={'sequence':1,'documentJson':row['document_json'],'documentSha256':row['document_sha']};r=batch_receipt(e);r['storeId']=2;self.api.saved[(DAY,1)]=r;self.assertEqual(self.cycle()['status'],'blocked');self.assertEqual(self.l.db.execute('SELECT count(*) FROM native_inbox_observations').fetchone()[0],0)
  def test_automatic_proof_receipt_is_rejected(self):self.api.fail='bad_receipt';self.assertEqual(self.cycle()['status'],'blocked')
- def test_read_unavailable_is_not_absence(self):
-  self.api.fail='read_unavailable';self.cycle();self.assertEqual(self.api.posts,0);self.assertEqual(self.state()['status'],'pending');self.api.fail=None;self.assertEqual(self.cycle()['status'],'received_unvalidated')
+ def test_read_unavailable_after_first_create_is_not_absence_or_ack(self):
+  self.api.fail='read_unavailable';self.assertEqual(self.cycle()['status'],'unknown');self.assertEqual(self.api.posts,1)
+  self.assertEqual(self.state()['status'],'unknown');self.assertIsNone(self.state()['receipt']);self.assertEqual(self.state()['absent_reads'],0)
+  self.assertEqual(self.l.db.execute('SELECT count(*) FROM native_inbox_observations').fetchone()[0],0)
+  self.cycle();self.assertEqual(self.api.posts,1);self.assertEqual(self.state()['absent_reads'],0)
+  self.api.fail=None;self.assertEqual(self.cycle()['status'],'received_unvalidated');self.assertEqual(self.api.posts,1)
+ def test_capability_5xx_never_dispatches_or_reads_key(self):
+  with patch.object(self.api,'_request',side_effect=SyncError('http_500')):self.cycle()
+  self.assertEqual(self.api.posts,0);self.assertEqual(self.api.keys,0);self.assertEqual(self.state()['attempts'],0)
+ def test_pre_receipt_5xx_still_requires_durable_mutation_receipt(self):
+  self.api.receipt_errors=['http_500'];self.api.fail='bad_receipt'
+  self.assertEqual(self.cycle()['status'],'blocked');self.assertIsNone(self.state()['receipt'])
+  self.assertEqual(self.l.db.execute('SELECT count(*) FROM native_inbox_observations').fetchone()[0],0)
+ def test_pre_receipt_5xx_still_requires_exact_independent_readback(self):
+  self.api.receipt_errors=['http_500']
+  self.api.after_send=lambda:self.api.saved[(DAY,1)].update(documentSha256='f'*64)
+  self.assertEqual(self.cycle()['status'],'blocked');self.assertIsNone(self.state()['receipt'])
+  self.assertEqual(self.api.posts,1);self.assertEqual(self.l.db.execute('SELECT count(*) FROM native_inbox_observations').fetchone()[0],0)
  def test_metadata_receipts_never_include_document_or_photo(self):
   self.cycle()
   for _,route,p in self.api.calls:

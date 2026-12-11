@@ -100,6 +100,7 @@ import { prepareReviewedCountImport } from "./reviewedCountImport";
 import { REVIEWED_COUNT_IMPORT_LIMIT } from "../shared/reviewedCountImport";
 import { metadataWithNormalizationAudit, validateVerifiedZoneNormalization } from "./handoffZoneNormalization";
 import { getRetroactiveClosingStatus, saveRetroactiveClosing } from "./retroactiveClosing";
+import { nativeFenceCancellationRouter } from "./nativeFenceCancellationRouter";
 
 const PHASE1_OJALA_STORE_ID = 1;
 
@@ -614,6 +615,7 @@ const glassDayInput = z.object({ businessDate: requiredBusinessDateSchema, devic
 export const appRouter = router({
   system: systemRouter,
   storeAdmin: storeAdminRouter,
+  nativeFenceCancellation: nativeFenceCancellationRouter,
   auth: router({
     me: publicProcedure.query(opts => opts.ctx.user),
     store: protectedProcedure.query(async ({ ctx }) => {

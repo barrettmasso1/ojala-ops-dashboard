@@ -29,8 +29,9 @@ function encodeOAuthState(payload: OAuthStatePayload) {
 
 // Generate login URL at runtime so redirect URI reflects the current frontend origin.
 export const getLoginUrl = (returnPath?: string) => {
-  const oauthPortalUrl = import.meta.env.VITE_OAUTH_PORTAL_URL;
-  const appId = import.meta.env.VITE_APP_ID;
+  const runtime = (window as Window & { __OJALA_PUBLIC_CONFIG__?: { appId: string; oauthPortalUrl: string } }).__OJALA_PUBLIC_CONFIG__;
+  const oauthPortalUrl = runtime?.oauthPortalUrl || import.meta.env.VITE_OAUTH_PORTAL_URL;
+  const appId = runtime?.appId || import.meta.env.VITE_APP_ID;
   const origin = window.location.origin;
   const normalizedReturnPath = normalizeReturnPath(returnPath);
   const redirectUri = `${origin}/api/oauth/callback`;

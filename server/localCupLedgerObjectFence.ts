@@ -32,6 +32,7 @@ export async function acquireNativeLedgerObjectFence(
   if(!before)throw Error("native_rebind_ledger_required");
   const checked=inspectStoredLedger(JSON.parse(before.text),scope.storeId,scope.deviceId,scope.businessDate,scope.timeZone);
   if(checked.stored.serverFence?.state==="held")throw new NativeLedgerFenceHoldError("native_rebind_ledger_fenced",checked.stored.serverFence.token);
+  if(checked.stored.serverFence?.state==="cancelled")throw new NativeLedgerFenceHoldError("native_rebind_ledger_cancelled",checked.stored.serverFence.token);
   const index=checked.parsed.observations.findIndex(o=>o.observationId===scope.observationId);
   const record=checked.parsed.document.records[index];
   if(!record)throw Error("native_rebind_observation_required");
@@ -63,6 +64,27 @@ export async function acquireNativeLedgerObjectFence(
     throw new NativeLedgerFenceHoldError("native_rebind_fence_readback_mismatch",fence.token);
   return {store,scope,key,text,etag:actual.etag,fence,observation:held.parsed.observations[index],
     auditBinding:{...version,fenceToken:fence.token,fencedEtag:actual.etag,operationSha256:scope.operationSha256}};
+}
+
+/** Mandatory AFTER acquiring the SQL row locks, BEFORE any native SQL UPDATE.
+ * Administrative cancellation locks the same row, so a pre-acquired handle
+ * cannot authorize a delayed finalizer after cancellation wins that lock. */
+export async function assertNativeLedgerFenceStillOwned(handle:NativeLedgerFenceHandle) {
+  const actual=await handle.store.read(handle.key);
+  if(!actual||actual.text!==handle.text||actual.etag!==handle.etag)
+    throw Error("native_rebind_fence_not_owned");
+  const checked=inspectStoredLedger(JSON.parse(actual.text),handle.scope.storeId,
+    handle.scope.deviceId,handle.scope.businessDate,handle.scope.timeZone);
+  if(checked.stored.serverFence?.state!=="held"||checked.stored.serverFence.token!==handle.fence.token)
+    throw Error("native_rebind_fence_not_owned");
+  // A CDN may return the old exact held bytes after administrative cancellation.
+  // Only a no-op conditional PUT ACK at origin, while holding the SAME SQL row
+  // lock as cancellation, proves that the handle still owns the origin object.
+  // No new token, lease, bytes or retry. Unknown ACK never authorizes SQL.
+  await handle.store.compareAndPut(handle.key,handle.text,handle.etag);
+  const saved=await handle.store.read(handle.key);
+  if(!saved||saved.text!==handle.text||saved.etag!==handle.etag)
+    throw Error("native_rebind_fence_not_owned");
 }
 
 /** Internal only, after transaction promise COMMIT success AND SQL readback.

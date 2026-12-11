@@ -20,6 +20,7 @@ export function localLedgerFailureDiagnostic(error: unknown): LocalLedgerFailure
   if (!(error instanceof Error)) return {stage: "unknown", blockerCode: "unclassified_failure"};
   const fixed: Record<string, LocalLedgerFailureDiagnostic> = {
     native_rebind_ledger_fenced: {stage: "object_fence", blockerCode: "native_rebind_ledger_fenced"},
+    native_rebind_ledger_cancelled: {stage: "object_fence", blockerCode: "native_rebind_ledger_cancelled"},
     ledger_storage_etag_missing: {stage: "object_get", blockerCode: "ledger_storage_etag_missing"},
     ledger_storage_etag_not_strong: {stage: "object_get", blockerCode: "ledger_storage_etag_not_strong"},
     ledger_storage_content_encoding_present: {stage: "object_get", blockerCode: "ledger_storage_content_encoding_present"},
@@ -83,6 +84,12 @@ export function localLedgerRouteFailure(error: unknown, operation: LocalLedgerRo
     return {
       code: "CONFLICT",
       message: "native_rebind_ledger_fenced: a server-owned operation holds this ledger. No receipt confirmed; reconcile that operation without resending or releasing its hold blindly.",
+    };
+  }
+  if (error instanceof Error && error.message === "native_rebind_ledger_cancelled") {
+    return {
+      code: "CONFLICT",
+      message: "native_rebind_ledger_cancelled: this legacy ledger day is administratively quarantined. No receipt confirmed; do not resend or finalize legacy evidence. Independent ingestion remains separate.",
     };
   }
   if (operation === "submit") {

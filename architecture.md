@@ -62,3 +62,11 @@ existing Shopify reconciliation helper and proposed store POS metadata are the
 starting points. See [the deferred POS note](notes/pos-phase3-deferred-2026-09-30.md)
 for scope, reuse, future import boundaries and the current evidence gap. This is
 planning documentation; it does not authorize or implement Phase 3.
+
+## Native evidence reception and administrative cancellation
+
+Native inbox reception is separate from legacy ledger finalization. The SQLite client may perform a first conditional create after a 5xx pre-receipt failure only when the revision has never been dispatched; dispatched/uncertain revisions keep exact-receipt reconciliation and bounded retry rules. Server errors retain allowlisted storage stage/status without forwarding provider bodies.
+
+Historical cancellation is a terminal, audited alternative to releasing an unknown SQL operation. It preserves original ledger bytes and SQL row in verified immutable private backup, then conditionally changes only the server-owned fence marker. It keeps `sqlOutcome=indeterminate` and quarantines legacy finalization for the cancelled day; inbox admission remains independent. Native SQL mutations recheck exact fence ownership after locking their SQL row. Cancellation execution requires an authorized admin and explicit draining of legacy writers, not an assumption based on deployment success.
+
+The migrated runtime runs the existing Express/Vite development command on port 3000 under platform management, with deferred analysis disabled only in Preview. The production container compiles the same Vite/esbuild scripts and starts `dist/index.js`; no startup migration or auxiliary Beelink process is introduced.

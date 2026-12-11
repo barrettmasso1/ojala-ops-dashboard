@@ -35,6 +35,16 @@ La cola fotográfica añade dos columnas locales, `inbox_pinned` y `source_exclu
 
 La validación automática mantiene su ruta original para acuses antiguos. Los acuses inbox terminan como `received_unvalidated`; nunca disparan `finalizeLocalCupEvidence`.
 
+### Primer envío cuando el pre-receipt falla
+
+Una revisión con estado `pending`, cero intentos y ninguna marca de despacho puede intentar su primera creación condicional si, después de negociar capacidades, la consulta previa del acuse devuelve un error HTTP 5xx. El cliente confirma en SQLite la marca `unknown`, el intento y el momento de despacho **antes** del I/O. No considera el 5xx una prueba de ausencia. Tras un envío incierto, no vuelve a usar esta excepción: concilia el acuse exacto y mantiene los límites de ausencia/tiempo/intentos. Un `unknown` histórico sin marca de despacho tampoco se degrada a `pending`.
+
+Los 401/403 siguen conservando los holds de autorización. Si el servidor logra escribir pero falla el GET posterior, no devuelve ACK. Los errores de firma y lectura llevan únicamente diagnóstico permitido de etapa/código/status; un AccessDenied nunca se convierte en ausencia.
+
+### Cancelación histórica
+
+La cancelación de los cinco fences del 5 al 9-dic se realiza por un flujo administrativo independiente y con respaldo privado verificado. Nunca se interpreta como COMMIT, ni se usa el helper de liberación reconstruyendo un handle. La cuarentena terminal evita repetir finalizaciones legacy de resultado indeterminado; no afecta a la nueva recepción inbox. La instalación del cliente y el evento real de aceptación siguen siendo pasos separados de publicar código o cancelar un fence.
+
 ## Activación en el equipo instalado
 
 Publicar primero el checkpoint del proyecto original en el mismo sitio, conservando visibilidad y configuración. Verificar las tres capacidades públicas desde una vía autorizada. Una respuesta 403 es un bloqueo de acceso; no acredita ausencia de la ruta y no autoriza cambiar de dominio, identidad o controles.

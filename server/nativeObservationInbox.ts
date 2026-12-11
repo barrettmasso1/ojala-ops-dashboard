@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { localLedgerInputSchema, parseLocalLedger, type ParsedLocalLedger } from "./localCupLedger";
+import { localLedgerFailureDiagnostic } from "./localLedgerRouteErrors";
 import {
   LedgerConflict,
   requireLocalLedgerObjectFenceCapabilities,
@@ -50,15 +51,22 @@ export function nativeObservationInboxKey(scope: InboxScope) {
   return `native-evidence-inbox/v1/store-${scope.storeId}/${scope.deviceId}/${scope.businessDate}/revision-${scope.sequence}.json`;
 }
 
-function persistedFailure(message: string): never {
+function persistedFailure(message: string, error?: unknown): never {
+  if (error !== undefined) {
+    const diagnostic = localLedgerFailureDiagnostic(error);
+    if (diagnostic.blockerCode !== "unclassified_failure") {
+      message += ` [stage=${diagnostic.stage}; blocker=${diagnostic.blockerCode}`
+        + (diagnostic.upstreamStatus === undefined ? "" : `; upstream_status=${diagnostic.upstreamStatus}`) + "]";
+    }
+  }
   throw new NativeObservationInboxError("INTERNAL_SERVER_ERROR", message);
 }
 
 async function readConfirmed(store: LocalLedgerBlobStore, key: string): Promise<BlobRead> {
   let actual: BlobRead | null;
   try { actual = await store.read(key); }
-  catch { return persistedFailure("Observation inbox readback unavailable; no receipt confirmed"); }
-  if (!actual || !/^"[\x21\x23-\x7e\x80-\xff]+"$/.test(actual.etag)) {
+  catch (error) { return persistedFailure("Observation inbox readback unavailable; no receipt confirmed", error); }
+  if (!actual || !/^[\"][\x21\x23-\x7e\x80-\xff]+[\"]$/.test(actual.etag)) {
     return persistedFailure("Observation inbox object identity missing; no receipt confirmed");
   }
   return actual;
@@ -142,7 +150,7 @@ export async function ingestNativeObservationInbox(
     await store.compareAndPut(key, candidateText, null);
   } catch (error) {
     if (!(error instanceof LedgerConflict)) {
-      return persistedFailure("Observation inbox conditional create unconfirmed; no receipt issued");
+      return persistedFailure("Observation inbox conditional create unconfirmed; no receipt issued", error);
     }
     disposition = "already_persisted";
   }
@@ -215,9 +223,9 @@ export async function readNativeObservationInboxReceipt(
   } catch { throw new NativeObservationInboxError("BAD_REQUEST", "Invalid observation inbox receipt identity"); }
   let actual: BlobRead | null;
   try { actual = await store.read(key); }
-  catch { return persistedFailure("Observation inbox readback unavailable; no receipt confirmed"); }
+  catch (error) { return persistedFailure("Observation inbox readback unavailable; no receipt confirmed", error); }
   if (!actual) return null;
-  if (!/^"[\x21\x23-\x7e\x80-\xff]+"$/.test(actual.etag)) return persistedFailure("Observation inbox object identity missing; no receipt confirmed");
+  if (!/^[\"][\x21\x23-\x7e\x80-\xff]+[\"]$/.test(actual.etag)) return persistedFailure("Observation inbox object identity missing; no receipt confirmed");
   const checked = checkStored(actual.text, scope, timeZone);
   if (checked.stored.documentSha256 !== scope.documentSha256) throw new NativeObservationInboxError("CONFLICT", "Observation inbox receipt document hash conflicts");
   const confirmed = await readConfirmed(store, key);

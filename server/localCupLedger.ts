@@ -99,6 +99,16 @@ export const localLedgerFenceSchema=z.discriminatedUnion("state",[
   z.object({...fenceBase,state:z.literal("held")}).strict(),
   z.object({...fenceBase,state:z.literal("released"),releasedAt:z.iso.datetime(),
     sqlOutcome:z.literal("committed_readback_confirmed"),committedRowFingerprint:sha}).strict(),
+  z.object({...fenceBase,state:z.literal("cancelled"),sqlOutcome:z.literal("indeterminate"),
+    cancellation:z.object({
+      actor:z.object({userId:z.number().int().positive(),storeId:z.literal(1),role:z.literal("admin")}).strict(),
+      cancelledAt:z.iso.datetime(),requestedAt:z.iso.datetime(),cancellationId:z.string().uuid(),expectedRowFingerprint:sha,
+      expectedLedgerEtag:localLedgerVersionBindingSchema.shape.observedEtag,expectedLedgerSha256:sha,
+      backupSha256:sha,backupKey:z.string().regex(/^private\/native-fence-cancellations\/v1\/store-1\/[a-f0-9-]{36}\/[a-f0-9]{64}\.json$/),
+      operationSha256:sha,confirmIndeterminate:z.literal(true),legacyWritersDrained:z.literal(true),
+      legacyWritersDrainedVerifiedBySystem:z.literal(false),
+    }).strict(),
+  }).strict(),
 ]).refine(f=>f.purpose==="native_evidence_submit"||f.eventId!==undefined,"Event ID required for repair/finalize fence");
 export type LocalLedgerFence=z.infer<typeof localLedgerFenceSchema>;
 
