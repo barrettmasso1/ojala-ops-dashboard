@@ -36,6 +36,13 @@ export interface NativeFenceCancellationRows {
 export type NativeFenceCancellationDeps = {
   ledger: LocalLedgerBlobStore; backup: LocalLedgerBlobStore; rows: NativeFenceCancellationRows; timeZone: string;
 };
+/** Confirmed by scoped SELECT + GET. Preparation ONLY; deliberately NOT part
+ * of NATIVE_FENCE_CANCELLATION_ALLOWLIST and cannot pass the commit guard. */
+export const NATIVE_FENCE_ADDITIONAL_PREPARATION = Object.freeze({
+  deviceId: DEFAULT_OJALA_DEVICE, businessDate: "2026-12-10",
+  token: "389b618e-4f68-4fbf-8f9d-4c213bf6edbc", eventId: 1230061,
+});
+export const nativeFenceAdditionalPreviewInput = z.object({ eventId: z.literal(1230061) }).strict();
 export function requireNativeFenceCancellationAdministrator(actor: NativeFenceCancellationActor) {
   if (actor.role !== "admin" || !Number.isSafeInteger(actor.id) || actor.id < 1) throw Error("native_cancellation_admin_required");
   if (actor.storeId !== 1) throw Error("native_cancellation_tenant_not_allowed");
@@ -93,6 +100,16 @@ function metadata(input: NativeFenceCancellationInput, disposition: "cancelled" 
 export async function previewNativeFenceCancellation(actor: NativeFenceCancellationActor, raw: unknown, deps: NativeFenceCancellationDeps) {
   requireNativeFenceCancellationAdministrator(actor);
   const input = nativeFenceCancellationPreviewInput.parse(raw); requireNativeFenceCancellationScope(actor, input);
+  return previewExactNativeFenceCancellation(actor, input, deps);
+}
+export async function previewAdditionalNativeFenceCancellation(actor: NativeFenceCancellationActor, raw: unknown, deps: NativeFenceCancellationDeps) {
+  requireNativeFenceCancellationAdministrator(actor);
+  nativeFenceAdditionalPreviewInput.parse(raw);
+  const preview = await previewExactNativeFenceCancellation(actor, NATIVE_FENCE_ADDITIONAL_PREPARATION, deps);
+  return { ...preview, draftExecuteAllowed: false as const, commitBlocked: true as const,
+    commitBlockedReason: "native_cancellation_preparation_only" as const };
+}
+async function previewExactNativeFenceCancellation(actor: NativeFenceCancellationActor, input: z.infer<typeof nativeFenceCancellationPreviewInput>, deps: NativeFenceCancellationDeps) {
   requireLocalLedgerObjectFenceCapabilities(deps.ledger); requireLocalLedgerObjectFenceCapabilities(deps.backup);
   const row = await deps.rows.read(input.eventId, actor.storeId);
   const actual = await deps.ledger.read(ledgerStorageKey(actor.storeId, input.deviceId, input.businessDate));

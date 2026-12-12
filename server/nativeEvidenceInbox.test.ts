@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { hashText, type LocalObservation } from "./localCupLedger";
 import { handoffCaptureMetadataJson } from "./handoffVisualPayload";
 import { isDeferredAnalysisDue, isDeferredHandoffSource, type PersistedHandoffRow } from "./handoffDurableReceipt";
+import { createNativeInboxTask } from "./nativeInboxAnalysis";
 import { isNativeLocalEvidenceSource, localEvidenceSource } from "./nativeLocalEvidence";
 import {
   ingestNativeEvidenceInbox,
@@ -280,6 +281,24 @@ describe("native inbox cannot acquire CV or worker authority", () => {
   it("rejects an inconsistent existing manager identity", () => {
     const f = fixture();
     expect(() => nativeInboxReceipt({ ...f.row, reviewedAt: now, reviewedByUserId: null }, f.envelope, 1)).toThrow("review identity");
+  });
+  it.each(["validated", "requires_review"] as const)("reconciles a processed %s task without upload, reset or native proof", async status => {
+    const f = fixture();
+    const task = { ...createNativeInboxTask({ storeId: 1, eventId: f.row.id, imageSha256: f.row.imageSha256!,
+      sourceDetail: f.row.sourceDetail!, captureMetadataJson: f.row.captureMetadataJson! }, now), status, attempts: 2 };
+    f.row.analysisAttempts = 2; f.row.analysisEvidenceJson = JSON.stringify({ nativeInboxTask: task,
+      cupDescriptions: [{ slot: 1, size: "unknown", source: "unknown", note: "" }] });
+    const original = structuredClone(f.row), d = dependencies(f.row, f.row);
+    const result = await ingestNativeEvidenceInbox(f.input, store, d.deps, now);
+    expect(result.receipt).toMatchObject({ automaticProcessingRequested: true, inboxProcessing: { status, attempts: 2 }, automaticValidation: null, nativeProofCreated: false });
+    expect(d.process).not.toHaveBeenCalled(); expect(f.row).toEqual(original);
+  });
+  it.each(["storeId", "eventId", "imageSha256", "captureMetadataJsonSHA", "attempts"])("rejects task substitution in %s", key => {
+    const f = fixture(), task = createNativeInboxTask({ storeId: 1, eventId: f.row.id, imageSha256: f.row.imageSha256!,
+      sourceDetail: f.row.sourceDetail!, captureMetadataJson: f.row.captureMetadataJson! }, now);
+    Object.assign(task, { [key]: ["storeId", "eventId", "attempts"].includes(key) ? 99 : "f".repeat(64) });
+    f.row.analysisEvidenceJson = JSON.stringify({ nativeInboxTask: task });
+    expect(() => nativeInboxReceipt(f.row, f.envelope, 1)).toThrow("automatic analysis authority");
   });
 });
 

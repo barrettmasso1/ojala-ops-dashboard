@@ -1,4 +1,5 @@
 import { ShiftCupCountsPanel } from "@/components/ShiftCupCountsPanel";
+import { NativeInboxProcessingStatus, type NativeInboxProcessing } from "@/components/NativeInboxProcessingStatus";
 import { hasClosingRecord, LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { LocalCupLedgerPanel } from "@/components/LocalCupLedgerPanel";
 import { ComparisonSourcesPanel } from "@/components/ComparisonSourcesPanel";
@@ -3590,6 +3591,15 @@ export default function ManagerDashboard() {
                             </div>
                             <span className={`w-max rounded-full border px-3 py-1 text-[11px] font-medium uppercase tracking-[0.16em] ${handoffVisualStatusClass(status)}`}>{nativeLabel ? nativeLabel.badge : handoffVisualStatusLabel(status)}</span>
                           </div>
+
+                          <NativeInboxProcessingStatus
+                            key={`${user?.id}:${storeContext.data?.id}:${selectedDate}:${event.id}`}
+                            eventId={event.id}
+                            inboxProcessing={(event as typeof event & { inboxProcessing?: NativeInboxProcessing | null }).inboxProcessing}
+                            imageUrl={event.imageUrl}
+                            timeZone={timeZone}
+                            isAdmin={isAdmin}
+                          />
 
                           {nativeLabel ? (
                             <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label={`Local proof signals for record ${event.id}`}>

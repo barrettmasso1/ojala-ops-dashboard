@@ -555,8 +555,8 @@ async function processHandoffVisualEvent(input: {
     });
   }
 
-  // Inbox is a receipt-only boundary. Server zone configuration, native CV
-  // certification and AI decisions must not become prerequisites or side effects.
+  // The image attachment enrolls the NEW inbox task atomically. This request
+  // still performs no analysis/finalization: zone, CV and AI are not receipt prerequisites.
   if (inboxOnly) {
     return { eventId: event.id, status: event.analysisStatus, disposition: "evidence_persisted" as const, retryable: false };
   }

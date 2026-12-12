@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getBusinessDate } from "../shared/businessDate";
+import { nativeInboxTaskFromRow, nativeInboxProcessingView } from "../shared/nativeInboxProcessing";
 import { hashText, localObservationSchema } from "./localCupLedger";
 import type { PersistedHandoffRow } from "./handoffDurableReceipt";
 import {
@@ -112,11 +113,16 @@ export function requireNativeInboxRowIdentity(row: PersistedHandoffRow, envelope
         saved.normalization_audit[key] !== expected.normalization_audit[key])) {
     throw new NativeEvidenceInboxError("CONFLICT", "Stored capture or original normalization provenance conflicts with inbox evidence");
   }
-  // Inbox rows must never acquire machine authority. Existing native A is read
-  // only and may already have its own independent decision/proof.
-  if (!originalNative && ((row.analysisAttempts ?? 0) !== 0 || row.analysisEvidenceJson != null
-      || row.analysisModel === NATIVE_LOCAL_PROOF_MODEL
-      || !["pending_review", "approved_by_manager", "discarded_by_manager"].includes(row.analysisStatus))) {
+  // Only a server-owned task bound to this exact original permits visual
+  // analysis. It never grants native-CV proof or legacy-finalization authority.
+  const task = nativeInboxTaskFromRow(row);
+  const coherentTask = task !== null && task.captureMetadataJsonSHA === hashText(row.captureMetadataJson ?? "")
+    && task.attempts === (row.analysisAttempts ?? 0);
+  if (!originalNative && (row.analysisModel === NATIVE_LOCAL_PROOF_MODEL
+      || (task !== null && !coherentTask)
+      || (!coherentTask && ((row.analysisAttempts ?? 0) !== 0 || row.analysisEvidenceJson != null
+        || !["pending_review", "approved_by_manager", "discarded_by_manager"].includes(row.analysisStatus)))
+      || (coherentTask && !["pending_review", "approved_by_ai", "discarded", "approved_by_manager", "discarded_by_manager"].includes(row.analysisStatus)))) {
     throw new NativeEvidenceInboxError("CONFLICT", "Inbox evidence unexpectedly acquired automatic analysis authority");
   }
   return originalNative ? "original_native" as const : "inbox" as const;
@@ -159,6 +165,10 @@ export function nativeInboxReceipt(row: PersistedHandoffRow, envelope: NativeInb
     nativeProofCreated: false as const,
     externalAiInvoked: false as const,
     deferredAnalysisRequested: false as const,
+    // The receipt itself invokes no AI. Processing has its own durable state;
+    // the legacy receipt status/authority continue to describe ingestion only.
+    inboxProcessing: nativeInboxProcessingView(row),
+    automaticProcessingRequested: nativeInboxTaskFromRow(row) !== null,
     physicalDeliveryCountCreated: false as const,
     countsAreSales: false as const,
     unreviewed: reviewedAt === null,

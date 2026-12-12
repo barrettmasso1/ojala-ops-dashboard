@@ -13,7 +13,7 @@ export function isPrivateLocalLedgerKey(raw:string):boolean {
     if(part===".."){parts.pop();continue;}
     parts.push(part);
   }
-  if(parts[0]==="private"&&parts[1]==="native-fence-cancellations")return true;
+  if(parts[0]==="private")return true;
   return parts[0]==="native-evidence-inbox-images" || parts[0]==="native-evidence-inbox" || parts[0]==="local-cup-ledger" || (parts[0]==="directional-handoffs" && parts[1]==="v1") || (parts[0]==="counter-pickups" && parts[1]==="v1") || (parts[0]==="comparison-sources" && parts[1]==="v1");
 }
 

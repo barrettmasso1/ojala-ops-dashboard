@@ -1,6 +1,6 @@
 # Recepción independiente de evidencia nativa
 
-Este cambio permite conservar nuevas fotografías y revisiones del dispositivo aunque la validación del ledger nativo anterior tenga un `serverFence` retenido. La recepción nueva tiene autoridad `ingestion_only` y estado `recibido_sin_validar`. No adelanta el ledger nativo, crea pruebas de CV, ejecuta IA ni genera conteos físicos, ventas o revisiones humanas.
+Este cambio permite conservar nuevas fotografías y revisiones del dispositivo aunque la validación del ledger nativo anterior tenga un `serverFence` retenido. El acuse de recepción tiene autoridad `ingestion_only` y estado `recibido_sin_validar`: confirma persistencia, no validación. La solicitud de ingreso no ejecuta IA. Para fotos NUEVAS se crea, en el mismo UPDATE que adjunta la imagen, una tarea durable de análisis visual independiente del ledger. Ni el ingreso ni la tarea adelantan el ledger nativo o crean pruebas de CV, conteos físicos, ventas o revisiones humanas.
 
 ## Rutas y acuses
 
@@ -24,6 +24,16 @@ El JPEG usa una clave determinista que incluye tienda, evento y SHA-256 completo
 La unión de imagen y fila SQL es condicional a identidad, imagen vacía, estado pendiente, cero intentos y ausencia de revisión o lease. La lectura posterior debe coincidir. Una fila nativa original que ya tiene imagen se devuelve sin reprocesarla ni modificar sus decisiones.
 
 El proxy público rechaza tanto `native-evidence-inbox` como `native-evidence-inbox-images`. La bandeja autenticada existente mantiene la autorización por tienda y firma privada de las imágenes. Los procesadores genéricos de IA, sus claims y finalizers excluyen expresamente el origen inbox.
+
+## Procesamiento durable de nuevas fotos
+
+La tarea `ojala_native_inbox_task_v1` vive en `analysisEvidenceJson.nativeInboxTask`, con ID estable `native-inbox:{storeId}:{eventId}`, hash de la imagen, origen y hash de metadatos originales. La actualización de imagen y tarea es atómica en SQL. Un replay no resetea tarea, intentos o revisión. Las fotos históricas sin ese marcador no se incorporan automáticamente.
+
+El callback publicado `/api/scheduled/native-inbox-analysis` se ejecuta por Heartbeat cada cinco minutos, independientemente del dashboard abierto. Verifica JWT de la plataforma, proyecto, expiración e identidad `taskUid` mediante introspección y un registro privado durable. El cuerpo de la llamada no decide tienda o evento. El registro se crea una sola vez después de confirmar la publicación del handler, con PUT condicional y lectura exacta; fallo de registro o de autenticación no modifica fotos.
+
+El trabajador toma leases SQL, revalida procedencia y bytes de la imagen, revisa la zona activa de la tienda y analiza evidencia visual con el modelo existente. Solo guarda tamaños con evidencia suficiente; unknown permanece unknown. Los fallos temporales se reintentan sin reenviar foto. Los ambiguos requieren revisión y una decisión humana concurrente no se sobrescribe. No llama a finalizadores legacy ni lee un fence como requisito para procesar la tarea nueva.
+
+Handoff Review muestra Recibida, En validación, Validada o Requiere revisión, aparte del estado de revisión humana. Consultar estado del bloqueo es una query administrativa de solo lectura; un respaldo ilegible, incluido 403, no se etiqueta ausente. La vista previa 1230061 es separada y no amplía la allowlist de ejecución de los cinco holds históricos.
 
 ## Cliente de la mini PC
 

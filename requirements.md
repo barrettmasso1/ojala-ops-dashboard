@@ -18,6 +18,16 @@ Los escritores legacy deben estar detenidos/drenados explícitamente antes de la
 
 El ledger cancelado mantiene una cuarentena terminal para la validación legacy de ese día. Esto no bloquea la recepción independiente por inbox. Mantener esta protección evita repetir operaciones de resultado desconocido; no se ofrece eliminar autenticación, integridad o controles de seguridad para prometer ausencia absoluta de bloqueos.
 
+## Procesamiento automático de fotos nuevas
+
+Al confirmar una foto nueva del inbox se crea una tarea durable en la misma fila, identificada por tienda y evento. La recepción no espera al analizador ni depende de un ledger legacy. La ejecución automática debe continuar con el dashboard cerrado mediante un callback autenticado del programador de la aplicación; la tarea, lease y reintentos viven en almacenamiento durable, no en memoria del navegador. Una pérdida de acuse o un reinicio no crea otra foto ni repite una finalización legacy.
+
+El procesador comprueba identidad, bytes, procedencia normalizada y coherencia con la zona de la tienda antes de validar evidencia. Solo conserva tamaños respaldados con confianza suficiente; mantiene unknown cuando falte evidencia. Los fallos temporales tienen reintentos acotados y los casos ambiguos conservan revisión administrativa. Nunca se sobrescriben decisiones o descripciones manuales con un resultado tardío.
+
+Handoff Review distingue Recibida, En validación, Validada y Requiere revisión, sin convertir una validación automática en aprobación humana o entrega física. La acción Consultar estado del bloqueo es de solo lectura y distingue held/cancelled, ID de cancelación y legibilidad verificada del respaldo. El evento 1230061 tiene una vista previa individual separada: preparar esa vista no autoriza ejecutar su cancelación.
+
+Las pruebas de aceptación se ejecutan fuera de producción con dos eventos nuevos, dashboard cerrado, pérdida de acuse, reintento y persistencia única. Las fotos y sus tamaños se miden como observaciones, por separado de entregas físicas revisadas y registros manuales/POS; ausencia, unknown o cobertura parcial nunca se sustituyen por cero ni por un conteo inventado.
+
 ## Operación y entrega
 
 Conservar el mismo proyecto, repositorio, integración GitHub, dominio y visibilidad. Probar escrituras solo con dependencias aisladas, nunca con datos sintéticos en producción. No ejecutar los auxiliares Beelink dentro de WebDev ni reejecutar la migración 0018. La publicación, instalación en Beelink, cancelación real y recepción real se reportan por separado y solo como verificadas cuando exista evidencia de cada una.

@@ -7,6 +7,8 @@ import { PlatformLocalLedgerStore, PlatformNativeFenceCancellationBackupStore } 
 import { commitNativeFenceCancellation, previewNativeFenceCancellation, nativeFenceCancellationCommitInput,
   nativeFenceCancellationPreviewInput, requireNativeFenceCancellationAdministrator, requireNativeFenceCancellationScope,
   type NativeFenceCancellationActor, type NativeFenceCancellationDeps } from "./nativeFenceCancellation";
+import { nativeFenceAdditionalPreviewInput, previewAdditionalNativeFenceCancellation } from "./nativeFenceCancellation";
+import { nativeFenceStatusInput, nativeFenceStatusUnavailable, readNativeFenceStatus, type NativeFenceStatusDeps } from "./nativeFenceStatus";
 
 async function dependencies(actor: NativeFenceCancellationActor, timeZone: string | undefined): Promise<NativeFenceCancellationDeps> {
   requireNativeFenceCancellationAdministrator(actor); // Before constructing adapters or opening DB.
@@ -28,6 +30,18 @@ async function dependencies(actor: NativeFenceCancellationActor, timeZone: strin
       },
     } };
 }
+/** Separate read-only adapter: never opens a transaction or SELECT FOR UPDATE. */
+async function statusDependencies(actor: NativeFenceCancellationActor, timeZone: string | undefined): Promise<NativeFenceStatusDeps> {
+  requireNativeFenceCancellationAdministrator(actor);
+  const db = await getDb();
+  if (!db) throw Error("native_cancellation_database_unavailable");
+  return { ledger: new PlatformLocalLedgerStore(), backup: new PlatformNativeFenceCancellationBackupStore(actor.storeId), timeZone: timeZone ?? "",
+    rows: { async read(eventId, storeId) {
+      const [row] = await db.select().from(frigateHandoffVisualEvents).where(and(
+        eq(frigateHandoffVisualEvents.id, eventId), eq(frigateHandoffVisualEvents.storeId, storeId))).limit(1);
+      return row ?? null;
+    } } };
+}
 async function safeCall<T>(fn: () => Promise<T>): Promise<T> {
   try { return await fn(); }
   catch (error) {
@@ -38,6 +52,19 @@ async function safeCall<T>(fn: () => Promise<T>): Promise<T> {
 }
 /** Single-item only. No batch, retry, AI, media mutations or SQL writes. */
 export const nativeFenceCancellationRouter = router({
+  status: adminProcedure.input(nativeFenceStatusInput).query(async ({ ctx, input }) => safeCall(async () => {
+    const actor = { id: ctx.user.id, storeId: ctx.user.storeId, role: ctx.user.role };
+    requireNativeFenceCancellationAdministrator(actor);
+    let deps: NativeFenceStatusDeps;
+    try { deps = await statusDependencies(actor, ctx.storeTimezone); }
+    catch { return nativeFenceStatusUnavailable("row_read"); }
+    return readNativeFenceStatus(actor, input, deps);
+  })),
+  previewAdditionalEvent: adminProcedure.input(nativeFenceAdditionalPreviewInput).query(async ({ ctx, input }) => safeCall(async () => {
+    const actor = { id: ctx.user.id, storeId: ctx.user.storeId, role: ctx.user.role };
+    requireNativeFenceCancellationAdministrator(actor);
+    return previewAdditionalNativeFenceCancellation(actor, input, await dependencies(actor, ctx.storeTimezone));
+  })),
   preview: adminProcedure.input(nativeFenceCancellationPreviewInput).query(async ({ ctx, input }) => safeCall(async () => {
     const actor = { id: ctx.user.id, storeId: ctx.user.storeId, role: ctx.user.role };
     requireNativeFenceCancellationScope(actor, input);

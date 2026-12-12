@@ -3,6 +3,8 @@ import { describeCameraCups, encodeCupReviewNotes, parseCupReviewNotes, preserve
 import { DEFERRED_SOURCE_PREFIX, MAX_DEFERRED_ANALYSIS_ATTEMPTS } from "./handoffDurableReceipt";
 import { NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX } from "./nativeEvidenceInbox";
 import { NATIVE_LOCAL_EVIDENCE_SOURCE_PREFIX, isNativeLocalEvidenceSource } from "./nativeLocalEvidence";
+import { createNativeInboxTask } from "./nativeInboxAnalysis";
+import { nativeInboxProcessingView } from "../shared/nativeInboxProcessing";
 import { NATIVE_LOCAL_PROOF_MODEL, buildNativeAutomaticValidationProof, nativeAutomaticValidationView, parseNativeAutomaticValidationProof, type NativeAutomaticValidationProof } from "./nativeLocalEvidence";
 import { and, count, desc, eq, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { nativeRebindRowFingerprint, readNativeHistoricalZoneAudit } from "./nativeHistoricalZoneAudit";
@@ -2791,6 +2793,7 @@ function handoffVisualPublicRow(row: typeof frigateHandoffVisualEvents.$inferSel
     cupDescriptionsMalformed: parsed.malformed,
     imageUrl: row.imageKey ? `/manus-storage/${row.imageKey}` : null,
     automaticValidation: nativeAutomaticValidationView(row),
+    inboxProcessing: nativeInboxProcessingView(row),
   };
 }
 
@@ -3132,13 +3135,20 @@ export async function attachHandoffVisualImage(input: {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
+  const inboxIdentity = input.expectedIdentity?.sourceDetail.startsWith(NATIVE_EVIDENCE_INBOX_SOURCE_PREFIX)
+    ? input.expectedIdentity : null;
+  const receivedAt = new Date();
+  const task = inboxIdentity ? createNativeInboxTask({ storeId: requireStoreId(input.storeId), eventId: input.id,
+    imageSha256: inboxIdentity.imageSha256, sourceDetail: inboxIdentity.sourceDetail,
+    captureMetadataJson: inboxIdentity.captureMetadataJson }, receivedAt) : null;
   await db
     .update(frigateHandoffVisualEvents)
     .set({
       imageKey: input.imageKey,
       imageMimeType: input.imageMimeType,
-      nextRetryAt: null,
+      nextRetryAt: task ? receivedAt : null,
       lastAnalysisError: null,
+      ...(task ? { analysisEvidenceJson: JSON.stringify({ nativeInboxTask: task }) } : {}),
     })
     .where(and(
       eq(frigateHandoffVisualEvents.id, input.id),
@@ -3150,6 +3160,7 @@ export async function attachHandoffVisualImage(input: {
       isNull(frigateHandoffVisualEvents.reviewedByUserId),
       or(isNull(frigateHandoffVisualEvents.analysisLeaseToken),eq(frigateHandoffVisualEvents.analysisLeaseToken,"")),
       or(isNull(frigateHandoffVisualEvents.analysisLeaseUntil),lte(frigateHandoffVisualEvents.analysisLeaseUntil,new Date())),
+      ...(task ? [isNull(frigateHandoffVisualEvents.analysisEvidenceJson)] : []),
       ...(input.expectedIdentity ? [
         eq(frigateHandoffVisualEvents.imageSha256,input.expectedIdentity.imageSha256),
         eq(frigateHandoffVisualEvents.captureMetadataJson,input.expectedIdentity.captureMetadataJson),

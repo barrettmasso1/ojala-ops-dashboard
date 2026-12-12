@@ -4,6 +4,7 @@ import { LedgerConflict, readLocalEvidenceObservation, saveLocalLedger, type Blo
 import { acquireNativeLedgerObjectFence, assertNativeLedgerFenceStillOwned, releaseNativeLedgerObjectFence, type NativeLedgerFenceHandle } from "./localCupLedgerObjectFence";
 import { commitNativeFenceCancellation, previewNativeFenceCancellation, NATIVE_FENCE_CANCELLATION_ALLOWLIST,
   type NativeFenceCancellationDeps } from "./nativeFenceCancellation";
+import { NATIVE_FENCE_ADDITIONAL_PREPARATION, previewAdditionalNativeFenceCancellation } from "./nativeFenceCancellation";
 import { nativeHistoricalRebindFixture } from "./nativeHistoricalZoneRebind.fixture";
 import { nativeRebindRowFingerprint } from "./nativeHistoricalZoneAudit";
 
@@ -28,8 +29,8 @@ class MemoryStore implements LocalLedgerBlobStore {
     this.objects.set(key, { text, etag: `"${hashText(text)}"` }); this.afterPut?.(key);
   }
 }
-function setup(index = 0) {
-  const entry = NATIVE_FENCE_CANCELLATION_ALLOWLIST[index], trace: string[] = [];
+function setup(index = 0, additional = false) {
+  const entry = additional ? NATIVE_FENCE_ADDITIONAL_PREPARATION : NATIVE_FENCE_CANCELLATION_ALLOWLIST[index], trace: string[] = [];
   const base = nativeHistoricalRebindFixture(), businessDate = entry.businessDate, at = businessDate + "T22:03:00.000Z";
   const observation = { ...base.observation, schema: "ojala_local_cup_observation_v1" as const, deviceId: DEFAULT_OJALA_DEVICE,
     observationId: hashText(DEFAULT_OJALA_DEVICE + "/handoff/" + base.observation.sourceEventId), businessDate,
@@ -74,6 +75,41 @@ beforeEach(() => { network.mockClear(); vi.stubGlobal("fetch", network); });
 afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
 
 describe("administrative native fence cancellation (no SQL writes, no real IO)", () => {
+  it("prepares only the independently verified exact additional event, never enables commit", async () => {
+    const f = setup(0, true);
+    const draft = await previewAdditionalNativeFenceCancellation(actor, { eventId: 1230061 }, f.deps);
+    expect(draft).toMatchObject({ status: "preview", draftExecuteAllowed: false, commitBlocked: true,
+      commitBlockedReason: "native_cancellation_preparation_only", backupWritten: false,
+      commitInput: NATIVE_FENCE_ADDITIONAL_PREPARATION });
+    expect(NATIVE_FENCE_CANCELLATION_ALLOWLIST).toHaveLength(5);
+    expect(NATIVE_FENCE_CANCELLATION_ALLOWLIST.some(v => v.eventId === 1230061)).toBe(false);
+    expect(f.trace).toEqual(["sql:select", "ledger:get"]);
+    f.trace.length = 0;
+    await expect(commitNativeFenceCancellation(actor, draft.commitInput, f.deps)).rejects.toThrow("not_allowlisted");
+    await expect(previewNativeFenceCancellation(actor, f.input, f.deps)).rejects.toThrow("not_allowlisted");
+    expect(f.trace).toEqual([]); expect(f.ledger.writes).toEqual([]); expect(f.backup.writes).toEqual([]); expect(f.s.locks).toBe(0);
+  });
+  it.each([{ eventId: 1230060 }, { eventId: 1230062 }, { eventId: 1230061, token: NATIVE_FENCE_ADDITIONAL_PREPARATION.token },
+    { eventId: 1230061, businessDate: "2026-12-10" }, { eventId: 1230061, storeId: 1 }, { eventIds: [1230061] }])("rejects additional scope override %j before IO", async input => {
+    const f = setup(0, true); await expect(previewAdditionalNativeFenceCancellation(actor, input, f.deps)).rejects.toThrow(); expect(f.trace).toEqual([]);
+  });
+  it.each(["token", "event", "date", "row", "image"]) ("revalidates additional fresh exact %s using unchanged preview guards", async mode => {
+    const f = setup(0, true);
+    if (mode === "row") f.s.row.analysisAttempts = 1;
+    else if (mode === "image") f.s.row.imageSha256 = "f".repeat(64);
+    else {
+      const saved = JSON.parse(f.ledger.objects.get(f.key)!.text);
+      if (mode === "token") saved.serverFence.token = "00000000-0000-4000-8000-000000000001";
+      if (mode === "event") saved.serverFence.eventId = 1230060;
+      if (mode === "date") saved.documentJson = saved.documentJson.replaceAll("2026-12-10", "2026-12-09");
+      f.ledger.objects.get(f.key)!.text = JSON.stringify(saved);
+    }
+    await expect(previewAdditionalNativeFenceCancellation(actor, { eventId: 1230061 }, f.deps)).rejects.toThrow();
+    expect(f.ledger.writes).toEqual([]); expect(f.backup.writes).toEqual([]); expect(f.s.locks).toBe(0);
+  });
+  it.each([{ ...actor, role: "staff" }, { ...actor, storeId: 2 }, { ...actor, id: 0 }])("rejects additional actor %j before IO", async invalid => {
+    const f = setup(0, true); await expect(previewAdditionalNativeFenceCancellation(invalid, { eventId: 1230061 }, f.deps)).rejects.toThrow(); expect(f.trace).toEqual([]);
+  });
   it.each([0, 1, 2, 3, 4])("previews exact allowlisted hold %s using GET/SELECT only", async index => {
     const f = setup(index), before = structuredClone(f.s.row);
     const result = await previewNativeFenceCancellation(actor, f.input, f.deps);

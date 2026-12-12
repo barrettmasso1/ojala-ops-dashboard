@@ -9,6 +9,7 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { registerPublicAppConfig } from "../publicAppConfig";
+import { registerNativeInboxScheduled } from "../nativeInboxScheduled";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise(resolve => {
@@ -38,6 +39,7 @@ async function startServer() {
   registerStorageProxy(app);
   registerOAuthRoutes(app);
   registerPublicAppConfig(app);
+  registerNativeInboxScheduled(app);
 
   app.use(
     "/api/trpc",
