@@ -4,10 +4,13 @@ import { glassDayView, glassRecordSchema, saveGlassObservation } from "./glassOb
 import counterSizeCalibration from "./counterSizeCalibration.json";
 import { ingestNativeEvidenceInbox, isNativeEvidenceInboxSource, NativeEvidenceInboxError, nativeEvidenceInboxInput, nativeEvidenceInboxReceiptInput, readNativeEvidenceInboxReceipt } from "./nativeEvidenceInbox";
 import { ingestNativeObservationInbox, NativeObservationInboxError, nativeObservationInboxInput, nativeObservationInboxReceiptInput, readNativeObservationInboxReceipt } from "./nativeObservationInbox";
+import { registerConfirmedObservationInboxLatest } from "./nativeObservationInboxLatest";
+import { readCameraDetectionLedger } from "./cameraDetectionLedger";
+import { ingestVisibleCupReadings, readVisibleCupReadings, VisibleCupReadingsError, visibleCupReadingsInput } from "./visibleCupReadings";
 import {NATIVE_EVIDENCE_PROTOCOL,NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,NATIVE_LOCAL_PROOF_MODEL,nativeEvidenceIdentity,nativeEvidenceUpload,requireEvidenceObservation,validateNativeEvidence,localEvidenceSource,nativeEvidenceReceipt,isNativeLocalEvidenceSource,buildNativeAutomaticValidationProof} from "./nativeLocalEvidence";
 import { LOCAL_LEDGER_PROTOCOL, localLedgerInputSchema, parseLocalLedger } from "./localCupLedger";
 import { localLedgerRouteFailure } from "./localLedgerRouteErrors";
-import { PlatformNativeEvidenceInboxStore, PlatformGlassStore, PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
+import { PlatformVisibleCupReadingsStore, PlatformNativeObservationInboxLatestStore, PlatformNativeEvidenceInboxStore, PlatformGlassStore, PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
 import { DIRECTIONAL_HANDOFF_PROTOCOL, DIRECTIONAL_HANDOFF_RECEIPT_PROTOCOL, directionalHandoffInputSchema, readDirectionalHandoffReceipt, readDirectionalHandoffs, saveDirectionalHandoffs } from "./directionalHandoff";
 import { NativeLedgerFenceHoldError } from "./localCupLedgerObjectFence";
 import { COUNTER_PICKUP_PROTOCOL, COUNTER_PICKUP_RECEIPT_PROTOCOL, counterPickupInputSchema, readCounterPickupReceipt, readCounterPickups, saveCounterPickups, type CounterPickupPhotoReader } from "./counterPickups";
@@ -1037,6 +1040,29 @@ export const appRouter = router({
       photoReceiptProtocol: "ojala_native_evidence_inbox_receipt_v1",
       authority: "ingestion_only", automaticValidation: false,
     })),
+    visibleCupReadingsCapabilities: publicProcedure.query(() => ({
+      protocol: "ojala_visible_cup_readings_v1", receiptProtocol: "ojala_visible_cup_readings_receipt_v1",
+      authority: "visible_snapshot_only", credentialScoped: true, browserRequired: false,
+      ingestionEndpoint: "frigate.ingestVisibleCupReadings", receiptEndpoint: "frigate.visibleCupReadingsReceipt",
+      createsPhysicalCounts: false, createsSales: false, sumsSnapshots: false,
+    })),
+    ingestVisibleCupReadings: publicProcedure.input(visibleCupReadingsInput).mutation(async ({ctx,input}) => {
+      const clientKey=credentialClientKey(ctx.req);enforceCredentialRateLimit("frigate",clientKey);
+      const store=await resolveFrigateStore(input.apiKey);
+      if(!store){recordCredentialFailure("frigate",clientKey);throw new TRPCError({code:"UNAUTHORIZED",message:"Unauthorized"});}
+      clearCredentialFailures("frigate",clientKey);
+      try{return await ingestVisibleCupReadings(new PlatformVisibleCupReadingsStore(store.id),{deviceId:input.deviceId,jsonlText:input.jsonlText},store);}
+      catch(error){if(error instanceof VisibleCupReadingsError)throw new TRPCError({code:error.code,message:error.message});
+        throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings persistence unconfirmed"});}
+    }),
+    visibleCupReadingsReceipt: publicProcedure.input(z.object({apiKey:z.string().min(1).max(2048),deviceId:z.string().uuid(),businessDate:requiredBusinessDateSchema}).strict()).mutation(async ({ctx,input}) => {
+      const clientKey=credentialClientKey(ctx.req);enforceCredentialRateLimit("frigate",clientKey);
+      const store=await resolveFrigateStore(input.apiKey);
+      if(!store){recordCredentialFailure("frigate",clientKey);throw new TRPCError({code:"UNAUTHORIZED",message:"Unauthorized"});}
+      clearCredentialFailures("frigate",clientKey);
+      try{return {receipt:await readVisibleCupReadings(new PlatformVisibleCupReadingsStore(store.id),{storeId:store.id,deviceId:input.deviceId,businessDate:input.businessDate},store.timezone)};}
+      catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings readback unavailable"});}
+    }),
     localCupObservationInboxReceipt: publicProcedure.input(nativeObservationInboxReceiptInput).mutation(async ({ ctx, input }) => {
       const clientKey = credentialClientKey(ctx.req); enforceCredentialRateLimit("frigate", clientKey);
       const store = await resolveFrigateStore(input.apiKey);
@@ -1064,11 +1090,17 @@ export const appRouter = router({
         }
         clearCredentialFailures("frigate", clientKey);
         try {
-          return await ingestNativeObservationInbox(new PlatformNativeEvidenceInboxStore(store.id), {
+          const revisionStore = new PlatformNativeEvidenceInboxStore(store.id);
+          const result = await ingestNativeObservationInbox(revisionStore, {
             sequence: input.sequence,
             documentJson: input.documentJson,
             documentSha256: input.documentSha256,
           }, store);
+          await registerConfirmedObservationInboxLatest(new PlatformNativeObservationInboxLatestStore(store.id), revisionStore, {
+            storeId: store.id, deviceId: result.receipt.deviceId, businessDate: result.receipt.businessDate,
+            sequence: result.receipt.sequence, documentSha256: result.receipt.documentSha256,
+          }, store.timezone);
+          return result;
         } catch (error) {
           if (error instanceof NativeObservationInboxError) {
             throw new TRPCError({ code: error.code, message: error.message });
@@ -1731,16 +1763,22 @@ export const appRouter = router({
       return glassDayView(new PlatformGlassStore(), store.id, input.deviceId, input.businessDate, store.timezone);
     }),
     localCupLedger: adminProcedure
-      .input(z.object({businessDate:requiredBusinessDateSchema,deviceId:z.string().uuid()}))
+      .input(z.object({businessDate:requiredBusinessDateSchema,deviceId:z.string().uuid()}).strict())
       .query(async ({ctx,input}) => {
         const store=await getActiveStoreById(ctx.user.storeId);
         if(!store)throw new TRPCError({code:"FORBIDDEN",message:"Store unavailable"});
         try{
-          const ledger=await readLocalLedger(new PlatformLocalLedgerStore(),store.id,input.deviceId,input.businessDate,store.timezone);
-          return ledger?{...ledger,storeId:store.id}:null;
+          return await readCameraDetectionLedger({storeId:store.id,deviceId:input.deviceId,
+            businessDate:input.businessDate,timeZone:store.timezone});
         }
         catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Local detection registry is temporarily unavailable"});}
       }),
+    visibleCupReadings: adminProcedure.input(z.object({businessDate:requiredBusinessDateSchema,deviceId:z.string().uuid()}).strict()).query(async ({ctx,input}) => {
+      const store=await getActiveStoreById(ctx.user.storeId);
+      if(!store)throw new TRPCError({code:"FORBIDDEN",message:"Store unavailable"});
+      try{return await readVisibleCupReadings(new PlatformVisibleCupReadingsStore(store.id),{storeId:store.id,deviceId:input.deviceId,businessDate:input.businessDate},store.timezone);}
+      catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings unavailable"});}
+    }),
     directionalHandoffs: adminProcedure
       .input(z.object({ businessDate: requiredBusinessDateSchema, deviceId: z.string().uuid() }).strict())
       .query(async ({ ctx, input }) => {

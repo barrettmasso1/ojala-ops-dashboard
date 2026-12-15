@@ -211,7 +211,7 @@ export const nativeObservationInboxReceiptInput = z.object({
 }).strict();
 
 /** Read an exact revision, not a mutable latest pointer; no writes or ledger access. */
-export async function readNativeObservationInboxReceipt(
+export async function readNativeObservationInboxSnapshot(
   store: LocalLedgerBlobStore,
   scope: InboxScope & { documentSha256: string },
   timeZone: string,
@@ -230,5 +230,15 @@ export async function readNativeObservationInboxReceipt(
   if (checked.stored.documentSha256 !== scope.documentSha256) throw new NativeObservationInboxError("CONFLICT", "Observation inbox receipt document hash conflicts");
   const confirmed = await readConfirmed(store, key);
   if (confirmed.text !== actual.text || confirmed.etag !== actual.etag) return persistedFailure("Observation inbox readback changed; no receipt confirmed");
-  return observationInboxReceipt(checked.stored, checked.parsed);
+  return { ...checked, etag: confirmed.etag };
+}
+
+/** Existing public receipt remains metadata-only; the snapshot is server-internal. */
+export async function readNativeObservationInboxReceipt(
+  store: LocalLedgerBlobStore,
+  scope: InboxScope & { documentSha256: string },
+  timeZone: string,
+) {
+  const snapshot = await readNativeObservationInboxSnapshot(store, scope, timeZone);
+  return snapshot ? observationInboxReceipt(snapshot.stored, snapshot.parsed) : null;
 }

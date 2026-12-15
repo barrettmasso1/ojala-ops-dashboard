@@ -15,6 +15,24 @@ Todas las rutas de datos usan la credencial de máquina existente. La tienda se 
 
 El lote contiene afirmaciones del emisor, no validación nativa. La fotografía fija el SHA-256 de los bytes exactos de `sourceObservationJson`. Una clasificación posterior se recibe como una nueva revisión del lote; no cambia el sobre fijado de una foto ya enviada.
 
+## Lectura Cámara del último inbox confirmado
+
+La ingestión de un lote confirmado registra después su identidad exacta en `private/native-observation-inbox-latest/v1/store-{id}/{device}/{day}.json`. El índice contiene solamente scope, secuencia, SHA-256 y recepción original. Su creación y avance usan CAS directo S3 y readback completo; nunca retrocede, no acepta otro hash para la misma secuencia y no modifica las revisiones originales ni el ledger retenido. Si falla el registro del índice, la ruta informa el fallo; la revisión puede estar persistida y su acuse exacto sigue siendo independiente. No reenviar por incertidumbre. La conciliación del índice requiere registrar la identidad verificada, no reimportar el lote.
+
+`dashboard.localCupLedger` toma tienda desde la sesión administrativa y selecciona una sola snapshot. Lee índice → revisión completa validada dos veces → índice otra vez; un movimiento concurrente obliga a una relectura acotada. No concatena revisiones ni consulta legacy cuando hay inbox confirmado. Sin índice usa legacy etiquetado, sin afirmar ausencia de revisiones no indexadas; un 403 o error nunca se interpreta como ausencia. La query no hace PUT, SQL de escritura, análisis ni conteos físicos.
+
+El panel muestra origen, autoridad `ingestion_only`, secuencia, SHA-256, última recepción y última lectura UTC real del servidor convertidas a la zona de la tienda. Conserva cada fila Sin clasificar. Las detecciones sin tamaño se muestran separadas del desglose de observaciones utilizables: un track sin evidencia de la misma escena permanece visible, pero no aumenta un tamaño utilizable ni representa una entrega física.
+
+Las revisiones anteriores al índice requieren conciliación puntual con secuencia y SHA exactos conocidos. El registro de esa metadata no prueba instalación de un cliente ni transmisión automática. La vía del detector sigue siendo `NativeHttp` → `frigate.ingestLocalCupObservationBatch` más acuse exacto. Las escenas del JSONL real usan la fuente separada descrita abajo; nunca inventar identidad de copa, timestamps, tamaños o semántica de entregas a partir de ellas.
+
+## Lecturas reales de copas visibles
+
+El archivo recibido utiliza exactamente `observed_at`, `visible_cups` y `labels`. `frigate.ingestVisibleCupReadings` recibe `{apiKey,deviceId,jsonlText}`, deriva la tienda de la credencial existente y separa las fechas mediante su zona horaria. Guarda líneas y SHA-256 originales en `private/visible-cup-readings/v1/store-{id}/{device}/{day}.json`, con autoridad `visible_snapshot_only`. La identidad es dispositivo/hora de escena: replay idéntico conserva recepción y filas; otra cuenta o etiquetas para esa hora es conflicto. CAS y readback exacto son obligatorios. Nunca genera tracks, imágenes, entregas físicas, ventas ni suma escenas.
+
+`frigate.visibleCupReadingsCapabilities` anuncia este contrato. `frigate.visibleCupReadingsReceipt` consulta `{apiKey,deviceId,businessDate}` sin escribir. `dashboard.visibleCupReadings` usa sesión administrativa, tienda y fecha seleccionada y alimenta un panel separado dentro de Cámara. El cero escrito en una escena es válido; ausencia o error no es cero. Sin etiqueta se presenta Sin clasificar sin cambiar la etiqueta original ni reclasificar observaciones inbox.
+
+El helper `beelink/local-cup-engine/visible_cups_sync.py` reutiliza `NativeHttp`, origen aprobado y archivo privado de credencial. Antes del primer envío crea un marcador durable local; ante ACK perdido solo concilia lecturas exactas. Un 401/403 conserva el bloqueo, no reintenta ciegamente ni cambia credenciales. Es un helper de una ejecución: no instala ni inicia daemon, scheduler, servicios o configuración Beelink. El operador existente puede integrarlo con su archivo/configuración reales usando `--config`, `--file` y `--timezone`; no ejecutar el helper en WebDev. Las pruebas se importan desde una copia externa con red simulada.
+
 ## Persistencia y privacidad
 
 Los documentos utilizan el adaptador de almacenamiento oficial Forge/S3, limitado a la tienda y a operaciones de creación condicional. Una revisión existente nunca se actualiza. El acuse exige ETag fuerte y lectura del objeto completo con la identidad exacta.
@@ -67,7 +85,7 @@ No cambiar `networkEnabled`, credenciales, endpoints de binding de credenciales 
 
 Esperar un evento real posterior a la publicación y a la instalación. Debe recibirse la revisión nueva y luego su fotografía con acuses inbox del mismo tenant/dispositivo/fecha. Consultar el acuse de metadatos nuevamente y comprobar una sola fila en la bandeja autenticada tras recargar. Verificar que la foto carga por la ruta privada existente. Conservar los hashes de los ledgers retenidos antes y después, sin liberarlos.
 
-Ese resultado acredita recepción. La validación y la clasificación de tamaños permanecen separadas. El panel de detector que depende del ledger nativo no incorpora automáticamente las afirmaciones nuevas del inbox. No convertir fotos, tracks, ACK o etiquetas en vasos físicos únicos. No usar evidencia sintética en producción ni reejecutar migraciones para esta entrega.
+Ese resultado acredita recepción. La validación y la clasificación de tamaños permanecen separadas. El panel Cámara incorpora la revisión inbox confirmada mediante el índice privado descrito arriba, sin mezclarla con el ledger nativo anterior. No convertir fotos, tracks, ACK o etiquetas en vasos físicos únicos. No usar evidencia sintética en producción ni reejecutar migraciones para esta entrega.
 
 ## Validación del código
 

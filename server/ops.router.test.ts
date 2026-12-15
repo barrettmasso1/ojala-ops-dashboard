@@ -83,10 +83,12 @@ const storageMocks = vi.hoisted(() => ({
 }));
 
 const localLedgerMocks=vi.hoisted(()=>({saveLocalLedger:vi.fn(),readLocalLedger:vi.fn(),readLocalLedgerReceipt:vi.fn(),readLocalEvidenceObservation:vi.fn()}));
+const inboxLatestMocks=vi.hoisted(()=>({readLatestConfirmedObservationInbox:vi.fn(async()=>null),registerConfirmedObservationInboxLatest:vi.fn()}));
 const directionalMocks=vi.hoisted(()=>({saveDirectionalHandoffs:vi.fn(),readDirectionalHandoffReceipt:vi.fn(),readDirectionalHandoffs:vi.fn()}));
 const counterPickupMocks=vi.hoisted(()=>({saveCounterPickups:vi.fn(),readCounterPickupReceipt:vi.fn(),readCounterPickups:vi.fn()}));
 const comparisonMocks=vi.hoisted(()=>({readComparisonSources:vi.fn(),saveIndependentManualComparison:vi.fn(),saveShopifyComparison:vi.fn()}));
-vi.mock("./localCupLedgerStorage",()=>({PlatformLocalLedgerStore:class {},PlatformDirectionalHandoffStore:class {},PlatformCounterPickupStore:class {},PlatformComparisonSourcesStore:class {},...localLedgerMocks}));
+vi.mock("./localCupLedgerStorage",()=>({PlatformVisibleCupReadingsStore:class {},PlatformNativeEvidenceInboxStore:class {},PlatformNativeObservationInboxLatestStore:class {},PlatformLocalLedgerStore:class {},PlatformDirectionalHandoffStore:class {},PlatformCounterPickupStore:class {},PlatformComparisonSourcesStore:class {},...localLedgerMocks}));
+vi.mock("./nativeObservationInboxLatest",()=>inboxLatestMocks);
 vi.mock("./directionalHandoff",async()=>{const actual=await vi.importActual<typeof import("./directionalHandoff")>("./directionalHandoff");return {...actual,...directionalMocks};});
 vi.mock("./counterPickups",async()=>{const actual=await vi.importActual<typeof import("./counterPickups")>("./counterPickups");return {...actual,...counterPickupMocks};});
 vi.mock("./comparisonSources",async()=>{const actual=await vi.importActual<typeof import("./comparisonSources")>("./comparisonSources");return {...actual,...comparisonMocks};});
@@ -2070,6 +2072,40 @@ describe("native local detector ledger authorization",()=>{
  it("rejects a false checksum before any storage write",async()=>{await expect(appRouter.createCaller(createContext(null)).frigate.submitLocalCupLedger({apiKey:"test-frigate-key",...envelope(),documentSha256:"f".repeat(64)})).rejects.toMatchObject({code:"BAD_REQUEST"});expect(localLedgerMocks.saveLocalLedger).not.toHaveBeenCalled();});
  it.each([null,"user"] as const)("blocks a dashboard read for %s",async role=>{await expect(appRouter.createCaller(createContext(role)).dashboard.localCupLedger({businessDate,deviceId})).rejects.toMatchObject({code:"FORBIDDEN"});expect(localLedgerMocks.readLocalLedger).not.toHaveBeenCalled();});
  it("scopes dashboard reads to the signed-in store",async()=>{dbMocks.getActiveStoreById.mockResolvedValue(storeTwo);await appRouter.createCaller(createContext("admin",2)).dashboard.localCupLedger({businessDate,deviceId});expect(localLedgerMocks.readLocalLedger).toHaveBeenCalledWith(expect.anything(),2,deviceId,businessDate,"America/Los_Angeles");});
+ it("reads latest inbox with authenticated store and keeps legacy fenced storage untouched",async()=>{
+   dbMocks.getActiveStoreById.mockResolvedValue(storeTwo);
+   inboxLatestMocks.readLatestConfirmedObservationInbox.mockResolvedValueOnce({sequence:3,businessDate,deviceId,records:[{id:"fixture-observation",size:"unknown"}],sizeBreakdown:{unknown:1}} as never);
+   const result=await appRouter.createCaller(createContext("admin",2)).dashboard.localCupLedger({businessDate,deviceId});
+   expect(result).toMatchObject({storeId:2,sequence:3,source:"native_evidence_inbox",sourceAuthority:"ingestion_only",inboxAvailability:"received"});
+   expect(inboxLatestMocks.readLatestConfirmedObservationInbox).toHaveBeenCalledWith(expect.anything(),expect.anything(),{storeId:2,deviceId,businessDate},"America/Los_Angeles");
+   expect(localLedgerMocks.readLocalLedger).not.toHaveBeenCalled();expect(inboxLatestMocks.registerConfirmedObservationInboxLatest).not.toHaveBeenCalled();
+ });
+ it("rejects a caller-selected tenant for the inbox dashboard read",async()=>{
+   await expect(appRouter.createCaller(createContext("admin",1)).dashboard.localCupLedger({businessDate,deviceId,storeId:2} as never)).rejects.toMatchObject({code:"BAD_REQUEST"});
+   expect(inboxLatestMocks.readLatestConfirmedObservationInbox).not.toHaveBeenCalled();
+ });
+ it("registers the latest index only after a confirmed inbox ingestion with credential scope",async()=>{
+  const module=await import("./nativeObservationInbox");const input=envelope();
+  const confirmed={success:true,receipt:{storeId:2,deviceId,businessDate,sequence:input.sequence,documentSha256:input.documentSha256}};
+  const ingestion=vi.spyOn(module,"ingestNativeObservationInbox").mockResolvedValueOnce(confirmed as never);
+  dbMocks.resolveActiveStoreCredential.mockResolvedValueOnce({store:storeTwo});
+  try {
+   await expect(appRouter.createCaller(createContext(null)).frigate.ingestLocalCupObservationBatch({apiKey:"test-managed-native",...input})).resolves.toEqual(confirmed);
+   expect(ingestion).toHaveBeenCalledWith(expect.anything(),input,storeTwo);
+   expect(inboxLatestMocks.registerConfirmedObservationInboxLatest).toHaveBeenCalledWith(expect.anything(),expect.anything(),{storeId:2,deviceId,businessDate,sequence:input.sequence,documentSha256:input.documentSha256},"America/Los_Angeles");
+   expect(localLedgerMocks.saveLocalLedger).not.toHaveBeenCalled();expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+  } finally {ingestion.mockRestore();}
+ });
+ it("reports an index registration failure without repeating or claiming unconfirmed ingestion",async()=>{
+  const module=await import("./nativeObservationInbox");const input=envelope();
+  const ingestion=vi.spyOn(module,"ingestNativeObservationInbox").mockResolvedValueOnce({success:true,receipt:{storeId:1,deviceId,businessDate,sequence:input.sequence,documentSha256:input.documentSha256}} as never);
+  inboxLatestMocks.registerConfirmedObservationInboxLatest.mockRejectedValueOnce(new module.NativeObservationInboxError("INTERNAL_SERVER_ERROR","fixture_index_not_confirmed"));
+  try {
+   await expect(appRouter.createCaller(createContext(null)).frigate.ingestLocalCupObservationBatch({apiKey:"test-frigate-key",...input})).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR",message:"fixture_index_not_confirmed"});
+   expect(ingestion).toHaveBeenCalledOnce();expect(inboxLatestMocks.registerConfirmedObservationInboxLatest).toHaveBeenCalledOnce();
+   expect(localLedgerMocks.saveLocalLedger).not.toHaveBeenCalled();expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();
+  } finally {ingestion.mockRestore();}
+ });
  it("a storage failure cannot produce a positive receipt",async()=>{localLedgerMocks.saveLocalLedger.mockRejectedValueOnce(Error("unavailable"));await expect(appRouter.createCaller(createContext(null)).frigate.submitLocalCupLedger({apiKey:"test-frigate-key",...envelope()})).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});});
  });
 
@@ -2307,4 +2343,17 @@ describe("native local photo API without browser or cloud analysis",()=>{
   expect(dbMocks.getHandoffVisualEventByCapture).not.toHaveBeenCalled();expect(dbMocks.reserveHandoffVisualEvent).not.toHaveBeenCalled();
  });
 
+});
+
+
+describe("visible snapshot route authorization",()=>{
+ const deviceId="00000000-0000-4000-8000-000000000001",businessDate="2026-01-20";
+ const jsonlText=JSON.stringify({observed_at:"2026-01-20T18:00:00-07:00",visible_cups:2,labels:["pint","sin etiqueta"]});
+ beforeEach(()=>{vi.clearAllMocks();dbMocks.resolveActiveStoreCredential.mockResolvedValue(null);dbMocks.getActiveStoreById.mockResolvedValue(storeOne);});
+ it("announces snapshots only, never sums or physical counts",async()=>{expect(await appRouter.createCaller(createContext(null)).frigate.visibleCupReadingsCapabilities()).toMatchObject({authority:"visible_snapshot_only",credentialScoped:true,createsPhysicalCounts:false,createsSales:false,sumsSnapshots:false});});
+ it("rejects an invalid machine key before visible storage",async()=>{await expect(appRouter.createCaller(createContext(null)).frigate.ingestVisibleCupReadings({apiKey:"invalid-visible-fixture",deviceId,jsonlText})).rejects.toMatchObject({code:"UNAUTHORIZED"});expect(storageMocks.storagePut).not.toHaveBeenCalled();});
+ it.each([null,"user"] as const)("blocks visible admin reads for %s",async(role)=>{await expect(appRouter.createCaller(createContext(role)).dashboard.visibleCupReadings({businessDate,deviceId})).rejects.toMatchObject({code:"FORBIDDEN"});});
+ it("rejects a caller-selected tenant",async()=>{await expect(appRouter.createCaller(createContext("admin")).dashboard.visibleCupReadings({businessDate,deviceId,storeId:2} as never)).rejects.toMatchObject({code:"BAD_REQUEST"});});
+ it("uses credential store for ingestion without touching a native ledger",async()=>{const module=await import("./visibleCupReadings");const spy=vi.spyOn(module,"ingestVisibleCupReadings").mockResolvedValueOnce({success:true} as never);dbMocks.resolveActiveStoreCredential.mockResolvedValueOnce({store:storeTwo});try{await appRouter.createCaller(createContext(null)).frigate.ingestVisibleCupReadings({apiKey:"test-managed-visible",deviceId,jsonlText});expect(spy).toHaveBeenCalledWith(expect.anything(),{deviceId,jsonlText},storeTwo);expect(localLedgerMocks.saveLocalLedger).not.toHaveBeenCalled();expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();}finally{spy.mockRestore();}});
+ it("uses session store/timezone for a read-only visible view",async()=>{const module=await import("./visibleCupReadings");const spy=vi.spyOn(module,"readVisibleCupReadings").mockResolvedValueOnce(null);dbMocks.getActiveStoreById.mockResolvedValueOnce(storeTwo);try{await expect(appRouter.createCaller(createContext("admin",2)).dashboard.visibleCupReadings({businessDate,deviceId})).resolves.toBeNull();expect(spy).toHaveBeenCalledWith(expect.anything(),{storeId:2,deviceId,businessDate},"America/Los_Angeles");expect(localLedgerMocks.saveLocalLedger).not.toHaveBeenCalled();}finally{spy.mockRestore();}});
 });

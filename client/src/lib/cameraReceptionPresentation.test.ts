@@ -3,14 +3,14 @@ import {renderToStaticMarkup} from "react-dom/server";
 import {describe,it,expect,vi,beforeEach} from "vitest";
 import {readFileSync} from "node:fs";
 import {receptionView} from "../lib/cameraReceptionPresentation";
-const state=vi.hoisted(()=>({query:{} as any,glass:{} as any}));
-vi.mock("@/lib/trpc",()=>({trpc:{dashboard:{localCupLedger:{useQuery:()=>state.query},glassObservations:{useQuery:()=>state.glass}}}}));
+const state=vi.hoisted(()=>({query:{} as any,glass:{} as any,visible:{} as any}));
+vi.mock("@/lib/trpc",()=>({trpc:{dashboard:{localCupLedger:{useQuery:()=>state.query},glassObservations:{useQuery:()=>state.glass},visibleCupReadings:{useQuery:()=>state.visible}}}}));
 import {LocalCupLedgerPanel} from "../components/LocalCupLedgerPanel";
 const day="2026-10-23";
 function fixture(){return {businessDate:day,detectedTracks:28,locallyVerifiedTargets:9,withoutSameFrameEvidence:11,
  ownerExcludedTargets:8,ownerConfirmedSizeTargets:6,automaticallyEstimatedSizeTargets:0,
  sizeBreakdown:{chico:2,mediano:4,pint:0,litro:0,unknown:3},provisionalSizeTargets:0,receivedAt:"2026-10-24T03:11:58Z",sequence:19,potentialRepeatedTracks:2,records:[]};}
-function render(){return renderToStaticMarkup(React.createElement(LocalCupLedgerPanel,{businessDate:day}));}
+function render(timeZone?:string){return renderToStaticMarkup(React.createElement(LocalCupLedgerPanel,{businessDate:day,timeZone}));}
  beforeEach(()=>{state.glass={};state.query={data:fixture(),dataUpdatedAt:Date.parse("2026-10-24T03:12:00Z"),isLoading:false,error:null};});
 describe("one authoritative camera size view",()=>{
  it("renders stored values without a manual closing or cloud photo",()=>{const html=render();expect(html).toContain("Registro recibido");expect(html).toContain("6 observaciones con tama");expect(html).toContain("2</td>");expect(html).toContain("4</td>");});
@@ -25,7 +25,7 @@ describe("one authoritative camera size view",()=>{
   expect(html).toContain("Mediano</td>");
   expect(html.match(/Prueba confirmada/g)).toHaveLength(2);
  });
- it("shows successful query time separately from the last received event",()=>{const html=render();expect(html).toContain("Última consulta exitosa");expect(html).toContain("Último evento recibido");expect(html).toContain("Actualización automática cada 5 segundos");});
+ it("shows server read time separately from receipt, without relabeling client cache time",()=>{const html=render();expect(html).toContain("Última lectura: No informada por el servidor");expect(html).toContain("Última recepción:");expect(html).not.toContain("Última consulta exitosa");expect(html).toContain("Actualización automática cada 5 segundos");});
  it("does not claim missing categories are waiting for transport",()=>{const html=render();expect(html).toContain("Sin asignaci");expect(html).not.toContain("Pint</td><td class=\"p-2\">Pendiente");});
  it("separates exclusions and missing same-scene evidence",()=>{const html=render();expect(html).toContain("Excluidos por tu revisi");expect(html).toContain("Sin evidencia de la misma escena");});
  it("never turns missing data into a zero",()=>{state.query.data=null;const html=render();expect(html).toContain("Sin registro de detecciones recibido");expect(html).not.toContain("Registro recibido</span>");});
@@ -47,4 +47,107 @@ describe("one authoritative camera size view",()=>{
  });
  it("old photo sizes are labelled as archive and stay separate",()=>{const s=readFileSync(new URL("../components/CameraSizeBreakdown.tsx",import.meta.url),"utf8");expect(s).toContain("Archivo de etiquetas");expect(s).not.toContain("Cámara: desglose automático por tamaño");});
  it("legacy photo table cannot replace the native table on overview",()=>{const s=readFileSync(new URL("../pages/ManagerDashboard.tsx",import.meta.url),"utf8");const start=s.indexOf('aria-label="Archivo independiente');const legacy=s.indexOf('<CameraSizeBreakdown');expect(start).toBeGreaterThan(0);expect(legacy).toBeGreaterThan(start);expect(s.slice(start,legacy)).toContain('<summary');expect(s.match(/<LocalCupLedgerPanel /g)).toHaveLength(1);});
+});
+
+describe("latest inbox source and server read presentation",()=>{
+ const lastReadAt="2026-10-24T04:42:10.123Z";
+ const digest="a".repeat(64);
+ function nativeFixture(){return {...fixture(),source:"native_evidence_inbox",sourceAuthority:"ingestion_only",
+  inboxAvailability:"received",lastReadAt,documentSha256:digest};}
+ function timestamp(value:string,timeZone:string){return new Date(value).toLocaleString("es-MX",{timeZone,hourCycle:"h23"});}
+ it("labels confirmed native inbox with ingestion-only authority, preserving stored observations",()=>{
+  state.query.data=nativeFixture();
+  const html=render();
+  expect(html).toContain("Registro recibido · último inbox confirmado");
+  expect(html).toContain("Origen: inbox nativo (native_evidence_inbox)");
+  expect(html).toContain("solo recepción (ingestion_only); no validación ni aprobación");
+  expect(html).toContain("Registro versión 19");expect(html).toContain(`Documento SHA-256: ${digest}`);
+  expect(html).toContain("6 observaciones con tamaño asignado");expect(html).toContain("3 observaciones utilizables sin tamaño identificado");
+  expect(html).toContain("Las observaciones no son copas físicas únicas ni ventas");
+  expect(html).not.toContain("sin confirmación del último inbox");
+ });
+ it("keeps old DTO fixtures readable without inventing inbox confirmation or server read time",()=>{
+  const html=render();
+  expect(html).toContain("Origen: registro legacy");expect(html).toContain("sin confirmación del último inbox");
+  expect(html).toContain("Última lectura: No informada por el servidor");expect(html).toContain("2</td>");
+  expect(html).not.toContain("Registro recibido · último inbox confirmado");
+ });
+ it("labels legacy fallback with unavailable inbox as not a latest inbox confirmation",()=>{
+  state.query.data={...fixture(),source:"legacy",sourceAuthority:"native_ledger",inboxAvailability:"unavailable",lastReadAt};
+  const html=render();
+  expect(html).toContain("Origen: registro legacy");expect(html).toContain("ledger nativo (native_ledger)");
+  expect(html).toContain("Inbox no disponible: no se pudo confirmar el último inbox");
+  expect(html).toContain("Estos datos no son una lectura confirmada del último inbox");
+  expect(html).toContain("sin confirmación del último inbox");expect(html).toContain("2</td>");
+  expect(html).not.toContain("Registro recibido · último inbox confirmado");expect(html).not.toContain("Consultando el registro local");
+ });
+ it("distinguishes verified absence from unreadable inbox without replacing fallback counts with zero",()=>{
+  state.query.data={...fixture(),source:"legacy",sourceAuthority:"native_ledger",inboxAvailability:"absent",lastReadAt};
+  const html=render();
+  expect(html).toContain("Sin índice de inbox confirmado para esta fecha");
+  expect(html).toContain("no prueba ausencia de revisiones ni significa cero observaciones");expect(html).toContain("4</td>");
+  expect(html).not.toContain("Inbox no disponible");expect(html).not.toContain("Registro recibido · último inbox confirmado");
+ });
+ it.each([undefined,"native_ledger"])("does not promote incomplete inbox authority %s to a confirmed latest receipt",sourceAuthority=>{
+  state.query.data={...nativeFixture(),sourceAuthority};
+  expect(render()).toContain("sin confirmación del último inbox");
+  expect(render()).not.toContain("Registro recibido · último inbox confirmado");
+ });
+ it.each([undefined,"absent","unavailable"])("does not promote inbox availability %s to a confirmed latest receipt",inboxAvailability=>{
+  state.query.data={...nativeFixture(),inboxAvailability};
+  expect(render()).toContain("sin confirmación del último inbox");
+  expect(render()).not.toContain("Registro recibido · último inbox confirmado");
+ });
+ it.each(["America/Mazatlan","America/Los_Angeles"])("uses server UTC read and receivedAt in the supplied store zone %s, never capture or cache time",timeZone=>{
+  state.query.data=nativeFixture();
+  const captureAt="2026-10-24T01:05:07Z";
+  state.query.data.records=[{id:"r-unknown",sourceEventId:"event-unknown",startedAt:captureAt,
+   verification:"same_frame_local_cv",ownerExcluded:false,possibleRepeatOf:[],size:"unknown",ownerConfirmedSize:false,sizeProvisional:false}];
+  const html=render(timeZone);
+  expect(html).toContain(`Última lectura: ${timestamp(lastReadAt,timeZone)}`);
+  expect(html).toContain(`Última recepción: ${timestamp(state.query.data.receivedAt,timeZone)}`);
+  expect(html).not.toContain(`Última lectura: ${timestamp(new Date(state.query.dataUpdatedAt).toISOString(),timeZone)}`);
+  expect(html).not.toContain(`Última recepción: ${timestamp(captureAt,timeZone)}`);
+  expect(html).toContain(`· ${timeZone}. Registro versión 19`);
+  expect(html).toContain("Captura / inicio del seguimiento");expect(html).toContain("La recepción no es la hora de captura");
+  expect(html).toContain(new Date(captureAt).toLocaleTimeString("es-MX",{timeZone,hourCycle:"h23"}));
+ });
+ it.each([undefined,null])("missing server read %s never falls back to dataUpdatedAt",lastReadAt=>{
+  state.query.data={...nativeFixture(),lastReadAt};
+  expect(render()).toContain("Última lectura: No informada por el servidor");
+ });
+ it.each(["not-a-time","2026-10-24T04:42:10",42])("invalid server UTC read %s stays unverified without discarding received observations",lastReadAt=>{
+  state.query.data={...nativeFixture(),lastReadAt};
+  const html=render();expect(html).toContain("Última lectura: No verificable");expect(html).toContain("2</td>");
+  expect(html).not.toContain("Invalid Date");
+ });
+ it("keeps last server read and native data on a query error without claiming current latest confirmation",()=>{
+  state.query.data=nativeFixture();state.query.error=new Error("network");
+  const html=render();
+  expect(html).toContain(`Última lectura: ${timestamp(lastReadAt,"America/Mazatlan")} (dato conservado; consulta actual sin confirmar)`);
+  expect(html).toContain("Datos conservados; consulta actual sin confirmar");
+  expect(html).toContain("no una lectura actualizada");expect(html).toContain("2</td>");
+  expect(html).not.toContain("Registro recibido · último inbox confirmado");
+ });
+ it("keeps unknown evidence and repeat observations as reported, not deduplicated physical deliveries",()=>{
+  state.query.data=nativeFixture();
+  state.query.data.records=[{id:"r-unknown",sourceEventId:"source-unknown",startedAt:lastReadAt,
+   verification:"same_frame_local_cv",ownerExcluded:false,possibleRepeatOf:["prior-track"],size:"unknown",ownerConfirmedSize:false,sizeProvisional:false}];
+  const html=render();
+  expect(html).toContain("Sin clasificar");expect(html).toContain("3 observaciones utilizables sin tamaño identificado");
+  expect(html).toContain("Sin resultado del clasificador de tamaños recibido");expect(html).toContain("Posible repetición");
+  expect(html).toContain("sin restarlos ni fusionarlos automáticamente");expect(html).toContain("Sin asignación confirmada");
+  expect(receptionView(state.query.data,day)).toMatchObject({classified:6,unclassified:3,uniqueDeliveryCount:null});
+ });
+ it("shows two unknown detector-only rows independently from zero usable size observations",()=>{
+  const record=(id:string)=>({id,sourceEventId:`source-${id}`,startedAt:lastReadAt,verification:"detector_track_only",ownerExcluded:false,possibleRepeatOf:[],size:"unknown",ownerConfirmedSize:false,sizeProvisional:false});
+  state.query.data={...nativeFixture(),detectedTracks:2,locallyVerifiedTargets:0,withoutSameFrameEvidence:2,ownerExcludedTargets:0,
+   ownerConfirmedSizeTargets:0,automaticallyEstimatedSizeTargets:0,potentialRepeatedTracks:0,
+   sizeBreakdown:{chico:0,mediano:0,pint:0,litro:0,unknown:0},records:[record("a"),record("b")]};
+  const first=render(),second=render();
+  expect(first).toContain("2 detecciones sin tamaño asignado");expect(first).toContain("0 observaciones utilizables sin tamaño identificado");
+  expect(first).toContain("Ver cada detección (2)");expect(first).toContain("Sin evidencia de la misma escena para clasificar tamaño");
+  expect(first.match(/source-a/g)).toHaveLength(1);expect(first.match(/source-b/g)).toHaveLength(1);expect(second).toBe(first);
+  expect(receptionView(state.query.data,day)).toMatchObject({uniqueDeliveryCount:null});
+ });
 });
