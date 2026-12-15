@@ -319,7 +319,24 @@ describe("strong GET, bounded origin CAS and no false receipts", () => {
     const store = new MemoryStore(); store.readHook = () => { throw new LedgerStorageError("https://private.invalid/?token=secret", "object_get", 403); };
     await expect(read(store)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR", message: "Visible cup readings GET unavailable" });
     await expect(ingest(store)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR", message: "Visible cup readings GET unavailable" });
-    expect(store.puts()).toEqual([]);
+    expect(store.puts()).toHaveLength(1);expect(store.puts()[0].expected).toBeNull();
+  });
+  it("allows first conditional origin creation when a missing object's GET is forbidden, not inferred absent",async()=>{
+    const store=new MemoryStore();store.readHook=value=>{if(!value)throw new LedgerStorageError("denied","object_get",403);return value;};
+    expect((await ingest(store,lines[4])).receipt.readingsPersisted).toBe(1);
+    expect(store.puts()).toHaveLength(1);expect(store.puts()[0].expected).toBeNull();
+    expect((await read(store))!.records).toHaveLength(1);
+  });
+  it("never overwrites an existing unreadable object during first conditional creation",async()=>{
+    const store=new MemoryStore();await ingest(store,lines[3]);const original=store.objects.get(key());store.calls=[];
+    store.readHook=()=>{throw new LedgerStorageError("denied","object_get",403);};
+    await expect(ingest(store,lines[4])).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});
+    expect(store.puts()).toHaveLength(1);expect(store.puts()[0].expected).toBeNull();expect(store.objects.get(key())).toBe(original);
+  });
+  it("does not accept wrong first-create readback after an unreadable initial GET",async()=>{
+    const store=new MemoryStore();store.readHook=value=>{if(!value)throw new LedgerStorageError("denied","object_get",403);return {...value,text:value.text+" "};};
+    await expect(ingest(store,lines[4])).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings first exact GET readback mismatch"});
+    expect(store.puts()).toHaveLength(1);
   });
   it.each(["absence", "weak", "bytes", "corrupt", "403"])("does not acknowledge post-PUT %s readback", async mode => {
     const store = new MemoryStore();

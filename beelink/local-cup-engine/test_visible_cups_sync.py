@@ -41,5 +41,21 @@ class VisibleSyncTests(unittest.TestCase):
         self.assertEqual(self.transport.sent,0); self.assertFalse(self.journal.exists())
     def test_disabled_never_touches_network(self):
         self.config['networkEnabled']=False; self.assertEqual(self.send()['status'],'disabled'); self.assertEqual(self.transport.calls,[])
+    def test_first_prereceipt_500_can_dispatch_once_after_capability_negotiation(self):
+        original=self.transport._request
+        def request(method,procedure,data=None):
+            if procedure.endswith('Receipt') and not self.transport.ready: raise SyncError('http_500')
+            return original(method,procedure,data)
+        self.transport._request=request
+        self.assertEqual(self.send()['status'],'received');self.assertEqual(self.transport.sent,1)
+    def test_uncertain_dispatch_never_uses_prereceipt_500_as_permission_to_resend(self):
+        digest=hashlib.sha256(self.source.read_bytes()).hexdigest();self.journal.write_text(json.dumps({'sourceFileSha256':digest,'status':'unknown'}))
+        original=self.transport._request
+        def request(method,procedure,data=None):
+            if procedure.endswith('Receipt'): raise SyncError('http_500')
+            return original(method,procedure,data)
+        self.transport._request=request
+        with self.assertRaisesRegex(SyncError,'http_500'):self.send()
+        self.assertEqual(self.transport.sent,0)
 
 if __name__=='__main__': unittest.main()

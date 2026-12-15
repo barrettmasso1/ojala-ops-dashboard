@@ -48,7 +48,15 @@ def send_visible_file(transport, config, source, journal, time_zone):
         return all(sum(1 for record in records if datetime.fromisoformat(record['observedAt'].replace('Z', '+00:00')) == at
                        and record['visibleCups'] == count and record['labels'] == labels) == 1 for at, count, labels in expected)
     old = json.loads(journal.read_text()) if journal.exists() else {}
-    if readback():
+    try:
+        already_received = readback()
+    except SyncError as exc:
+        if not re.fullmatch(r'http_5[0-9]{2}', str(exc)) or old.get('status') in ('unknown', 'acknowledged'):
+            raise
+        # Never dispatched: a failed GET is not absence; conditional creation can
+        # still be attempted after negotiation. Pin uncertainty before sending.
+        already_received = False
+    if already_received:
         atomic(journal, {'sourceFileSha256': digest, 'status': 'acknowledged'})
         return {'status': 'received', 'readingsPersisted': len(expected), 'sourceFileSha256': digest,
                 'networkAttempted': True, 'physicalDeliveryCountCreated': False, 'salesCreated': False}

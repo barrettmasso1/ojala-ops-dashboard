@@ -201,8 +201,22 @@ export async function ingestVisibleCupReadings(
   for (const businessDate of Array.from(grouped.keys()).sort()) {
     const scope = { storeId, deviceId: envelope.deviceId, businessDate };
     const key = visibleCupReadingsKey(scope);
-    const before = await get(store, key);
     const empty: Document = { schemaVersion: 1, protocol: PROTOCOL, authority: AUTHORITY, ...scope, records: [] };
+    let before: BlobRead | null;
+    try { before = await get(store, key); }
+    catch (readError) {
+      if (!(readError instanceof VisibleCupReadingsError) || readError.message !== "Visible cup readings GET unavailable") throw readError;
+      // An unreadable GET is NOT absence. Origin If-None-Match proves whether a
+      // first creation is possible without changing any existing object.
+      const firstText = JSON.stringify(merge(empty, grouped.get(businessDate)!));
+      try { await store.compareAndPut(key, firstText, null); }
+      catch (writeError) {
+        if (writeError instanceof LedgerConflict) throw readError;
+        return fail("Visible cup readings first conditional creation unconfirmed");
+      }
+      before = await get(store, key);
+      if (!before || before.text !== firstText) return fail("Visible cup readings first exact GET readback mismatch");
+    }
     const document = before ? checkDocument(before.text, scope, formatter) : empty;
     merge(document, grouped.get(businessDate)!);
     pending.push({ scope, key, before, document, empty, input: grouped.get(businessDate)! });
