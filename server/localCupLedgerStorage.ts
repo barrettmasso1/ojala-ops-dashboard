@@ -21,6 +21,7 @@ const safeKey=(key:string)=>/^local-cup-ledger\/v1\/store-[1-9]\d*\/[a-f0-9-]{36
 const safeObservationInboxKey=(key:string)=>/^native-evidence-inbox\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\/revision-[1-9]\d*\.json$/.test(key);
 const safeObservationInboxLatestKey=(key:string)=>/^private\/native-observation-inbox-latest\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
 const safeVisibleCupReadingsKey=(key:string)=>/^private\/visible-cup-readings\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
+const safeBeelinkPickupReadingsKey=(key:string)=>/^private\/beelink-pickup-readings\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
 const safeDirectionalKey=(key:string)=>/^directional-handoffs\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
 const safeCounterPickupKey=(key:string)=>/^counter-pickups\/v1\/store-[1-9]\d*\/[a-f0-9-]{36}\/\d{4}-\d{2}-\d{2}\.json$/.test(key);
 const safeFenceCancellationKey=(key:string)=>/^private\/native-fence-cancellations\/v1\/store-1\/[a-f0-9-]{36}\/[a-f0-9]{64}\.json$/.test(key);
@@ -84,7 +85,7 @@ export class PlatformLocalLedgerStore implements LocalLedgerBlobStore {
     const data=await p.json() as {url?:string};if(!data.url)throw Error("ledger_storage_presign_missing");
     const conditional:Record<string,string>={"Content-Type":"application/json"};
     conditional[expectedEtag?"If-Match":"If-None-Match"]=expectedEtag??"*";
-    const native=safeKey(key)||safeObservationInboxKey(key)||safeObservationInboxLatestKey(key)||safeVisibleCupReadingsKey(key)||safeFenceCancellationKey(key);
+    const native=safeKey(key)||safeObservationInboxKey(key)||safeObservationInboxLatestKey(key)||safeVisibleCupReadingsKey(key)||safeBeelinkPickupReadingsKey(key)||safeFenceCancellationKey(key);
     const r=await fetch(native?nativeLedgerCasPutUrl(data.url):safePutUrl(data.url),{method:"PUT",headers:conditional,
       body:text,redirect:"error",signal:AbortSignal.timeout(20000)});
     if(r.status===412||r.status===409)throw new LedgerConflict("concurrent_ledger_update");
@@ -127,6 +128,16 @@ export class PlatformVisibleCupReadingsStore extends PlatformLocalLedgerStore {
   }
   protected acceptsKey(key:string) {
     return safeVisibleCupReadingsKey(key)&&key.startsWith(`private/visible-cup-readings/v1/store-${this.tenantStoreId}/`);
+  }
+}
+
+export class PlatformBeelinkPickupReadingsStore extends PlatformLocalLedgerStore {
+  constructor(private readonly tenantStoreId: number) {
+    super();
+    if (!Number.isSafeInteger(tenantStoreId) || tenantStoreId < 1) throw Error("invalid_pickup_tenant");
+  }
+  protected acceptsKey(key: string) {
+    return safeBeelinkPickupReadingsKey(key) && key.startsWith("private/beelink-pickup-readings/v1/store-" + this.tenantStoreId + "/");
   }
 }
 

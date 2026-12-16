@@ -1,3 +1,4 @@
+import { BeelinkPickupPanel } from "@/components/BeelinkPickupPanel";
 import { ShiftCupCountsPanel } from "@/components/ShiftCupCountsPanel";
 import { NativeInboxProcessingStatus, type NativeInboxProcessing } from "@/components/NativeInboxProcessingStatus";
 import { hasClosingRecord, LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
@@ -1827,7 +1828,7 @@ export default function ManagerDashboard() {
               </div>
             </div>
             {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><ShiftCupCountsPanel key={selectedDate} businessDate={selectedDate} /></div>}
-            {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><LocalCupLedgerPanel businessDate={selectedDate} timeZone={timeZone} /></div>}
+            {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><LocalCupLedgerPanel businessDate={selectedDate} timeZone={timeZone} /><div className="mt-4"><BeelinkPickupPanel businessDate={selectedDate} timeZone={timeZone} /></div></div>}
             {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><HandoffVisualEvidenceOverviewPanel presentation={handoffVisualEvidencePresentation} businessDate={selectedDate} timeZone={timeZone} lastSuccessfulQueryAt={handoffVisualEvidenceOverviewQuery.dataUpdatedAt > 0 ? handoffVisualEvidenceOverviewQuery.dataUpdatedAt : null} /></div>}
             <div className="p-8 lg:p-10">
               <div className="rounded-[1.75rem] border border-[#e5ddd0] bg-[#f9f4ec] p-6">

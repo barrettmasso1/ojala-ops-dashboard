@@ -1,3 +1,5 @@
+import { BEELINK_PICKUP_PROTOCOL, beelinkPickupScopeInput, beelinkPickupWriteInput, readBeelinkPickups, saveBeelinkPickups } from "./beelinkPickupReadings";
+import { PlatformBeelinkPickupReadingsStore } from "./localCupLedgerStorage";
 import { storeNativeInboxImage } from "./nativeInboxImageStorage";
 import { readShiftCupCounts, saveShiftCupCounts, ShiftCupCountConflict, validateShiftCupDate } from "./shiftCupCounts";
 import { glassDayView, readGlassDayStatus, glassRecordSchema, saveGlassObservation } from "./glassObservations";
@@ -1040,6 +1042,18 @@ export const appRouter = router({
       photoReceiptProtocol: "ojala_native_evidence_inbox_receipt_v1",
       authority: "ingestion_only", automaticValidation: false,
     })),
+    beelinkPickupCapabilities: publicProcedure.query(() => ({
+      protocol: BEELINK_PICKUP_PROTOCOL, authority: "provisional_local_pickups" as const,
+    })),
+    ingestBeelinkPickups: glassMachine.input(beelinkPickupWriteInput).mutation(async ({ ctx, input }) => {
+      const { apiKey: _apiKey, ...report } = input;
+      return saveBeelinkPickups(new PlatformBeelinkPickupReadingsStore(ctx.glassStore.id), report, ctx.glassStore);
+    }),
+    beelinkPickupReceipt: glassMachine.input(beelinkPickupScopeInput.extend({ apiKey: z.string().min(1).max(2048) })).mutation(async ({ ctx, input }) => {
+      const { deviceId, businessDate } = input;
+      return { receipt: await readBeelinkPickups(
+        new PlatformBeelinkPickupReadingsStore(ctx.glassStore.id), { deviceId, businessDate }, ctx.glassStore) };
+    }),
     visibleCupReadingsCapabilities: publicProcedure.query(() => ({
       protocol: "ojala_visible_cup_readings_v1", receiptProtocol: "ojala_visible_cup_readings_receipt_v1",
       authority: "visible_snapshot_only", credentialScoped: true, browserRequired: false,
@@ -1789,6 +1803,11 @@ export const appRouter = router({
       catch(error){
         console.warn("[dashboard.visibleCupReadings] unavailable", error instanceof VisibleCupReadingsError ? error.diagnostic ?? localLedgerFailureDiagnostic(error) : localLedgerFailureDiagnostic(error));
         throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings unavailable"});}
+    }),
+    beelinkPickups: adminProcedure.input(beelinkPickupScopeInput).query(async ({ ctx, input }) => {
+      const store = await getActiveStoreById(ctx.user.storeId);
+      if (!store) throw new TRPCError({ code: "FORBIDDEN", message: "Store unavailable" });
+      return readBeelinkPickups(new PlatformBeelinkPickupReadingsStore(store.id), input, store);
     }),
     directionalHandoffs: adminProcedure
       .input(z.object({ businessDate: requiredBusinessDateSchema, deviceId: z.string().uuid() }).strict())
