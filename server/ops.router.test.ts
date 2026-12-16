@@ -87,7 +87,8 @@ const inboxLatestMocks=vi.hoisted(()=>({readLatestConfirmedObservationInbox:vi.f
 const directionalMocks=vi.hoisted(()=>({saveDirectionalHandoffs:vi.fn(),readDirectionalHandoffReceipt:vi.fn(),readDirectionalHandoffs:vi.fn()}));
 const counterPickupMocks=vi.hoisted(()=>({saveCounterPickups:vi.fn(),readCounterPickupReceipt:vi.fn(),readCounterPickups:vi.fn()}));
 const comparisonMocks=vi.hoisted(()=>({readComparisonSources:vi.fn(),saveIndependentManualComparison:vi.fn(),saveShopifyComparison:vi.fn()}));
-vi.mock("./localCupLedgerStorage",()=>({PlatformVisibleCupReadingsStore:class {},PlatformNativeEvidenceInboxStore:class {},PlatformNativeObservationInboxLatestStore:class {},PlatformLocalLedgerStore:class {},PlatformDirectionalHandoffStore:class {},PlatformCounterPickupStore:class {},PlatformComparisonSourcesStore:class {},...localLedgerMocks}));
+const glassStoreMocks=vi.hoisted(()=>({read:vi.fn()}));
+vi.mock("./localCupLedgerStorage",()=>({PlatformGlassStore:class {read=glassStoreMocks.read;},PlatformVisibleCupReadingsStore:class {},PlatformNativeEvidenceInboxStore:class {},PlatformNativeObservationInboxLatestStore:class {},PlatformLocalLedgerStore:class {},PlatformDirectionalHandoffStore:class {},PlatformCounterPickupStore:class {},PlatformComparisonSourcesStore:class {},...localLedgerMocks}));
 vi.mock("./nativeObservationInboxLatest",()=>inboxLatestMocks);
 vi.mock("./directionalHandoff",async()=>{const actual=await vi.importActual<typeof import("./directionalHandoff")>("./directionalHandoff");return {...actual,...directionalMocks};});
 vi.mock("./counterPickups",async()=>{const actual=await vi.importActual<typeof import("./counterPickups")>("./counterPickups");return {...actual,...counterPickupMocks};});
@@ -2356,4 +2357,94 @@ describe("visible snapshot route authorization",()=>{
  it("rejects a caller-selected tenant",async()=>{await expect(appRouter.createCaller(createContext("admin")).dashboard.visibleCupReadings({businessDate,deviceId,storeId:2} as never)).rejects.toMatchObject({code:"BAD_REQUEST"});});
  it("uses credential store for ingestion without touching a native ledger",async()=>{const module=await import("./visibleCupReadings");const spy=vi.spyOn(module,"ingestVisibleCupReadings").mockResolvedValueOnce({success:true} as never);dbMocks.resolveActiveStoreCredential.mockResolvedValueOnce({store:storeTwo});try{await appRouter.createCaller(createContext(null)).frigate.ingestVisibleCupReadings({apiKey:"test-managed-visible",deviceId,jsonlText});expect(spy).toHaveBeenCalledWith(expect.anything(),{deviceId,jsonlText},storeTwo);expect(localLedgerMocks.saveLocalLedger).not.toHaveBeenCalled();expect(dbMocks.finalizeLocalCupEvidence).not.toHaveBeenCalled();}finally{spy.mockRestore();}});
  it("uses session store/timezone for a read-only visible view",async()=>{const module=await import("./visibleCupReadings");const spy=vi.spyOn(module,"readVisibleCupReadings").mockResolvedValueOnce(null);dbMocks.getActiveStoreById.mockResolvedValueOnce(storeTwo);try{await expect(appRouter.createCaller(createContext("admin",2)).dashboard.visibleCupReadings({businessDate,deviceId})).resolves.toBeNull();expect(spy).toHaveBeenCalledWith(expect.anything(),{storeId:2,deviceId,businessDate},"America/Los_Angeles");expect(localLedgerMocks.saveLocalLedger).not.toHaveBeenCalled();}finally{spy.mockRestore();}});
+});
+
+
+describe("optional dashboard camera and glass read statuses", () => {
+  const deviceId = "00000000-0000-4000-8000-000000000001";
+  const businessDate = "2026-01-20";
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dbMocks.getActiveStoreById.mockResolvedValue(storeOne);
+    glassStoreMocks.read.mockResolvedValue(null);
+    inboxLatestMocks.readLatestConfirmedObservationInbox.mockResolvedValue(null);
+    localLedgerMocks.readLocalLedger.mockResolvedValue(null);
+  });
+  it.each([null, "user"] as const)("blocks both optional readers for %s before touching storage", async role => {
+    const caller = appRouter.createCaller(createContext(role));
+    await expect(caller.dashboard.glassObservations({businessDate, deviceId})).rejects.toMatchObject({code: "FORBIDDEN"});
+    await expect(caller.dashboard.localCupLedger({businessDate, deviceId})).rejects.toMatchObject({code: "FORBIDDEN"});
+    expect(glassStoreMocks.read).not.toHaveBeenCalled();
+    expect(inboxLatestMocks.readLatestConfirmedObservationInbox).not.toHaveBeenCalled();
+    expect(localLedgerMocks.readLocalLedger).not.toHaveBeenCalled();
+  });
+  it("rejects caller-selected tenants for both optional readers", async () => {
+    const caller = appRouter.createCaller(createContext("admin"));
+    await expect(caller.dashboard.glassObservations({businessDate, deviceId, storeId: 2} as never)).rejects.toMatchObject({code: "BAD_REQUEST"});
+    await expect(caller.dashboard.localCupLedger({businessDate, deviceId, storeId: 2} as never)).rejects.toMatchObject({code: "BAD_REQUEST"});
+    expect(glassStoreMocks.read).not.toHaveBeenCalled();
+    expect(inboxLatestMocks.readLatestConfirmedObservationInbox).not.toHaveBeenCalled();
+  });
+  it("keeps inactive-store rejection separate from optional storage status", async () => {
+    dbMocks.getActiveStoreById.mockResolvedValue(null);
+    const caller = appRouter.createCaller(createContext("admin"));
+    await expect(caller.dashboard.glassObservations({businessDate, deviceId})).rejects.toMatchObject({code: "FORBIDDEN"});
+    await expect(caller.dashboard.localCupLedger({businessDate, deviceId})).rejects.toMatchObject({code: "FORBIDDEN"});
+    expect(glassStoreMocks.read).not.toHaveBeenCalled();
+    expect(inboxLatestMocks.readLatestConfirmedObservationInbox).not.toHaveBeenCalled();
+  });
+  it("reads glass under the administrative store and date with explicit absence", async () => {
+    dbMocks.getActiveStoreById.mockResolvedValue(storeTwo);
+    const result = await appRouter.createCaller(createContext("admin", 2)).dashboard.glassObservations({businessDate, deviceId});
+    expect(glassStoreMocks.read).toHaveBeenCalledWith(`glass-observations/v1/store-2/${deviceId}/${businessDate}.json`);
+    expect(result).toEqual({businessDate, deviceId, availability: "absent", records: [], total: 0});
+  });
+  it("distinguishes an existing valid empty glass document from a missing object", async () => {
+    glassStoreMocks.read.mockResolvedValue({etag: '"fixture-strong"', text: JSON.stringify({version: 1, storeId: 1, deviceId, businessDate, records: []})});
+    await expect(appRouter.createCaller(createContext("admin")).dashboard.glassObservations({businessDate, deviceId})).resolves.toEqual({businessDate, deviceId, availability: "available", records: [], total: 0});
+  });
+  it("returns unreadable glass with null counters and only a safe object-403 diagnostic", async () => {
+    glassStoreMocks.read.mockRejectedValueOnce(new Error("ledger_storage_read_failed_403"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await appRouter.createCaller(createContext("admin")).dashboard.glassObservations({businessDate, deviceId});
+      expect(result).toEqual({businessDate, deviceId, availability: "unavailable", records: null, total: null, diagnostic: {stage: "object_get", blockerCode: "ledger_storage_read_failed", upstreamStatus: 403}});
+      expect(warn).toHaveBeenCalledWith("[dashboard.glassObservations] unavailable", result.availability === "unavailable" ? result.diagnostic : undefined);
+    } finally { warn.mockRestore(); }
+  });
+  it("does not expose signer response bodies, signed URLs or tokens in glass status or logs", async () => {
+    glassStoreMocks.read.mockRejectedValueOnce(new Error("Storage signed URL failed (403): fixture-secret https://private.example/signed?token=fixture-secret"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await appRouter.createCaller(createContext("admin")).dashboard.glassObservations({businessDate, deviceId});
+      expect(result).toMatchObject({availability: "unavailable", diagnostic: {stage: "presign_get", upstreamStatus: 403}});
+      expect(JSON.stringify([result, warn.mock.calls])).not.toMatch(/fixture-secret|https:|token=/);
+    } finally { warn.mockRestore(); }
+  });
+  it("returns absent camera only when inbox and legacy both confirm null", async () => {
+    const result = await appRouter.createCaller(createContext("admin")).dashboard.localCupLedger({businessDate, deviceId});
+    expect(result).toMatchObject({businessDate, deviceId, availability: "absent"});
+    expect(result).not.toHaveProperty("detectedTracks");
+    expect(result).not.toHaveProperty("sizeBreakdown");
+  });
+  it("returns camera unavailable rather than query-500 or fabricated zero when both reads are denied", async () => {
+    inboxLatestMocks.readLatestConfirmedObservationInbox.mockRejectedValueOnce(new Error("ledger_storage_read_failed_403"));
+    localLedgerMocks.readLocalLedger.mockRejectedValueOnce(new Error("ledger_storage_read_failed_403"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await appRouter.createCaller(createContext("admin")).dashboard.localCupLedger({businessDate, deviceId});
+      expect(result).toMatchObject({availability: "unavailable", diagnostic: {inbox: {stage: "object_get", upstreamStatus: 403}, legacy: {stage: "object_get", upstreamStatus: 403}}});
+      expect(result).not.toHaveProperty("detectedTracks");
+      expect(result).not.toHaveProperty("sizeBreakdown");
+      expect(localLedgerMocks.saveLocalLedger).not.toHaveBeenCalled();
+      expect(inboxLatestMocks.registerConfirmedObservationInboxLatest).not.toHaveBeenCalled();
+    } finally { warn.mockRestore(); }
+  });
+  it("keeps camera unavailable when denied inbox is followed by confirmed missing legacy", async () => {
+    inboxLatestMocks.readLatestConfirmedObservationInbox.mockRejectedValueOnce(new Error("ledger_storage_read_failed_403"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(appRouter.createCaller(createContext("admin")).dashboard.localCupLedger({businessDate, deviceId})).resolves.toMatchObject({availability: "unavailable", diagnostic: {inbox: {upstreamStatus: 403}}});
+    } finally { warn.mockRestore(); }
+  });
 });

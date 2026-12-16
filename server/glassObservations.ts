@@ -2,6 +2,7 @@ import { z } from "zod";
 import { getBusinessDate } from "../shared/businessDate";
 import { hashText } from "./localCupLedger";
 import { LedgerConflict, type LocalLedgerBlobStore } from "./localCupLedgerStorage";
+import { localLedgerFailureDiagnostic, type LocalLedgerFailureDiagnostic } from "./localLedgerRouteErrors";
 import calibration from "./glassCalibration.json";
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
@@ -42,7 +43,7 @@ function glassKey(storeId: number, deviceId: string, day: string) {
 async function loadDay(store: LocalLedgerBlobStore, storeId: number, deviceId: string, day: string, tz: string) {
   const key = glassKey(storeId, deviceId, day);
   const raw = await store.read(key);
-  const document = raw ? fileSchema.parse(JSON.parse(raw.text)) :
+  const document = raw !== null ? fileSchema.parse(JSON.parse(raw.text)) :
     { version: 1 as const, storeId, deviceId, businessDate: day, records: [] as GlassRecord[] };
   if (document.storeId !== storeId || document.deviceId !== deviceId || document.businessDate !== day)
     throw new Error("glass_store_scope_mismatch");
@@ -53,7 +54,8 @@ async function loadDay(store: LocalLedgerBlobStore, storeId: number, deviceId: s
     seen.add(row.eventId);
     verify(row, storeId, tz);
   }
-  return { key, etag: raw?.etag ?? null, document };
+  // Only the adapter's explicit null (object GET 404) establishes absence.
+  return { key, etag: raw?.etag ?? null, document, exists: raw !== null };
 }
 
 export async function saveGlassObservation(store: LocalLedgerBlobStore, storeId: number, tz: string, input: GlassRecord) {
@@ -87,11 +89,36 @@ export async function saveGlassObservation(store: LocalLedgerBlobStore, storeId:
   return { persisted: true, storeId, record: saved } as const;
 }
 
-export async function glassDayView(store: LocalLedgerBlobStore, storeId: number, deviceId: string, day: string, tz: string) {
-  const { document } = await loadDay(store, storeId, deviceId, day, tz);
+function projectGlassDay(document: z.infer<typeof fileSchema>, day: string) {
   const rows = document.records.map(row => ({
     eventId: row.eventId, size: row.size, observedAt: row.observedAt,
     calibration: calibration.trials.some(test => test.eventId === row.eventId),
   })).sort((a, b) => b.observedAt.localeCompare(a.observedAt));
   return { businessDate: day, records: rows.slice(0, 50), total: rows.length };
+}
+
+/** Legacy receipt DTO and throwing semantics remain unchanged for machine callers. */
+export async function glassDayView(store: LocalLedgerBlobStore, storeId: number, deviceId: string, day: string, tz: string) {
+  const { document } = await loadDay(store, storeId, deviceId, day, tz);
+  return projectGlassDay(document, day);
+}
+
+export type GlassDayStatus =
+  | (ReturnType<typeof projectGlassDay> & { deviceId: string; availability: "available" })
+  | { businessDate: string; deviceId: string; availability: "absent"; records: []; total: 0 }
+  | { businessDate: string; deviceId: string; availability: "unavailable"; records: null; total: null;
+      diagnostic: LocalLedgerFailureDiagnostic };
+
+/** Optional, read-only dashboard source. The router must authorize the admin/store
+ * before calling. Neither a 403 nor a signer/decoder failure proves absence.
+ * Null records/total deliberately cannot be consumed as an observed zero. */
+export async function readGlassDayStatus(store: LocalLedgerBlobStore, storeId: number, deviceId: string, day: string, tz: string): Promise<GlassDayStatus> {
+  try {
+    const { document, exists } = await loadDay(store, storeId, deviceId, day, tz);
+    if (!exists) return { businessDate: day, deviceId, availability: "absent", records: [], total: 0 };
+    return { ...projectGlassDay(document, day), deviceId, availability: "available" };
+  } catch (error) {
+    return { businessDate: day, deviceId, availability: "unavailable", records: null, total: null,
+      diagnostic: localLedgerFailureDiagnostic(error) };
+  }
 }

@@ -157,10 +157,14 @@ describe("original visible cup snapshots", () => {
   it("never reads or changes existing legacy ledgers/photos/fences/analysis", async () => {
     const store = new MemoryStore();
     const foreignKey = `local-cup-ledger/v1/store-1/${DEVICE}/2026-12-14.json`;
-    const legacy = { text: '{"serverFence":{"state":"held"}}', etag: '"held"' };
+    const legacy = { text: '{"serverFence":{"state":"held"},"sales":[{"id":123}],"physicalDeliveryCount":9}', etag: '"held"' };
     store.objects.set(foreignKey, legacy);
+    const cancelledKey = `private/native-fence-cancellations/v1/store-1/${DEVICE}/${"a".repeat(64)}.json`;
+    const cancelled = { text: '{"state":"cancelled","sqlOutcome":"indeterminate"}', etag: '"cancelled"' };
+    store.objects.set(cancelledKey, cancelled);
     await ingest(store); await read(store);
     expect(store.objects.get(foreignKey)).toBe(legacy);
+    expect(store.objects.get(cancelledKey)).toBe(cancelled);
     expect(store.calls.every(call => call.key.startsWith("private/visible-cup-readings/v1/"))).toBe(true);
   });
 });
@@ -259,6 +263,371 @@ describe("strict input, observation integrity and scope", () => {
 });
 
 describe("strong GET, bounded origin CAS and no false receipts", () => {
+  it("acknowledges every submitted scene when another writer appends after PUT before GET", async () => {
+    const store = new MemoryStore(); const competing = new MemoryStore();
+    await ingest(competing, line("2026-12-14T18:10:00-07:00", 5, Array(5).fill("pint")));
+    const appended = JSON.parse(competing.objects.get(key())!.text).records[0];
+    const batch = [line("2026-12-14T18:00:00-07:00", 10, Array(10).fill("pint")),
+      line("2026-12-14T18:01:00-07:00", 10, Array(10).fill("pint"))].join("\n");
+    let advanced = false;
+    store.readHook = (value, _count, objectKey) => {
+      if (!value || advanced) return value;
+      advanced = true;
+      store.rewrite(objectKey, doc => { doc.records.push(appended); });
+      return store.objects.get(objectKey)!;
+    };
+    expect((await ingest(store, batch)).receipt.days).toEqual([
+      { businessDate: "2026-12-14", readings: 2, totalStoredReadings: 3 },
+    ]);
+    expect(store.puts()).toHaveLength(1);
+    const confirmed = await read(store);
+    expect(confirmed!.records.map(record => record.visibleCups)).toEqual([10, 10, 5]);
+    expect(confirmed!.latest!.visibleCups).toBe(5);
+    expect(confirmed!.physicalDeliveryCount).toBeNull();
+  });
+  it("simultaneous different ingests both receive receipts and preserve both scene identities", async () => {
+    const store = new MemoryStore();
+    const scenes = [line("2026-12-14T18:00:00-07:00", 10, Array(10).fill("pint")),
+      line("2026-12-14T18:01:00-07:00", 10, Array(10).fill("pint"))];
+    const results = await Promise.all(scenes.map(scene => ingest(store, scene)));
+    expect(results.every(result => result.success && result.receipt.readingsPersisted === 1)).toBe(true);
+    expect(results.every(result => result.receipt.physicalDeliveryCountCreated === false && result.receipt.salesCreated === false)).toBe(true);
+    const view = await read(store);
+    expect(view!.records.map(record => record.sourceLine)).toEqual(scenes);
+    expect(view!.latest!.visibleCups).toBe(10);
+    expect(new Set(view!.records.map(record => record.id)).size).toBe(2);
+  });
+  it("confirms read-only replay after a concurrent append while preserving the first raw line and reception", async () => {
+    const store = new MemoryStore(); const competing = new MemoryStore();
+    const first = `  ${lines[4]} \r`;
+    await ingest(store, first);
+    const original = JSON.parse(store.objects.get(key())!.text).records[0];
+    vi.setSystemTime("2026-12-15T02:00:00.000Z");
+    await ingest(competing, line("2026-12-14T18:10:00-07:00", 5, Array(5).fill("pint")));
+    const appended = JSON.parse(competing.objects.get(key())!.text).records[0];
+    store.calls = []; store.readCount = 0;
+    store.readHook = (value, count, objectKey) => {
+      if (count !== 2) return value;
+      store.rewrite(objectKey, doc => { doc.records.push(appended); });
+      return store.objects.get(objectKey)!;
+    };
+    const equivalent = JSON.stringify({ labels: ["pint", "pint"], visible_cups: 2, observed_at: "2026-12-15T01:08:07.000Z" });
+    expect((await ingest(store, equivalent)).receipt.days[0].totalStoredReadings).toBe(2);
+    expect(store.puts()).toEqual([]);
+    expect((await read(store))!.records[0]).toEqual(original);
+    expect((await read(store))!.latest!.visibleCups).toBe(5);
+  });
+  it.each(["weak", "missing", "unchanged"])("never acknowledges a larger replay with %s ETag evidence", async mode => {
+    const store = new MemoryStore(); const competing = new MemoryStore();
+    await ingest(store, lines[4]);
+    const original = store.objects.get(key())!;
+    await ingest(competing, line("2026-12-14T18:10:00-07:00"));
+    const appended = JSON.parse(competing.objects.get(key())!.text).records[0];
+    store.calls = []; store.readCount = 0;
+    store.readHook = (value, count) => {
+      if (count === 1) return value;
+      const doc = JSON.parse(value!.text); doc.records.push(appended);
+      return { text: JSON.stringify(doc), etag: mode === "weak" ? 'W/"weak"' : mode === "missing" ? "" : original.etag };
+    };
+    await expect(ingest(store, lines[4])).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+    expect(store.puts()).toEqual([]);
+  });
+  it("confirms a concurrent append after first conditional creation when the initial GET was forbidden", async () => {
+    const store = new MemoryStore(); const competing = new MemoryStore();
+    await ingest(competing, line("2026-12-14T18:10:00-07:00"));
+    const appended = JSON.parse(competing.objects.get(key())!.text).records[0];
+    let advanced = false;
+    store.readHook = (value, _count, objectKey) => {
+      if (!value) throw new LedgerStorageError("denied", "object_get", 403);
+      if (advanced) return value;
+      advanced = true;
+      store.rewrite(objectKey, doc => { doc.records.push(appended); });
+      return store.objects.get(objectKey)!;
+    };
+    expect((await ingest(store, lines[4])).receipt.days[0].totalStoredReadings).toBe(2);
+    expect(store.puts()).toHaveLength(1);
+    expect(store.puts()[0].expected).toBeNull();
+  });
+  it.each(["timeout", "403"])("recovers a persisted reading after post-PUT GET %s with zero additional replay writes", async mode => {
+    const store = new MemoryStore();
+    store.readHook = value => {
+      if (!value) return null;
+      if (mode === "403") throw new LedgerStorageError("private", "object_get", 403);
+      throw Error("readback_timeout");
+    };
+    await expect(ingest(store, lines[4])).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+    expect(store.puts()).toHaveLength(1);
+    expect(store.calls.map(call => call.type)).toEqual(mode === "timeout"
+      ? ["read", "put", "read", "read"] : ["read", "put", "read"]);
+    const original = store.objects.get(key())!;
+    store.readHook = undefined; store.calls = [];
+    vi.setSystemTime("2026-12-15T02:00:00.000Z");
+    expect((await ingest(store, lines[4])).receipt.readingsPersisted).toBe(1);
+    expect(store.objects.get(key())).toEqual(original);
+    expect(store.puts()).toEqual([]);
+    await ingest(store, line("2026-12-14T18:10:00-07:00", 5, Array(5).fill("pint")));
+    const view = await read(store);
+    expect(view!.records[0]).toEqual(JSON.parse(original.text).records[0]);
+    expect(view!.latest!.visibleCups).toBe(5);
+  });
+  it("recovers a persisted PUT whose response was lost without an additional replay write", async () => {
+    const store = new MemoryStore();
+    store.putHook = (objectKey, text, expected) => {
+      expect(expected).toBeNull();
+      store.objects.set(objectKey, { text, etag: `"${hash(text)}"` });
+      throw Error("response_lost_after_origin_persisted");
+    };
+    expect((await ingest(store, lines[4])).receipt.days).toEqual([
+      { businessDate: "2026-12-14", readings: 1, totalStoredReadings: 1 },
+    ]);
+    expect(store.calls.map(call => call.type)).toEqual(["read", "put", "read"]);
+    const original = store.objects.get(key())!;
+    store.putHook = undefined; store.calls = [];
+    vi.setSystemTime("2026-12-15T02:00:00.000Z");
+    expect((await ingest(store, lines[4])).receipt.readingsPersisted).toBe(1);
+    expect(store.objects.get(key())).toEqual(original);
+    expect(store.puts()).toEqual([]);
+    await ingest(store, line("2026-12-14T18:10:00-07:00", 5, Array(5).fill("pint")));
+    expect((await read(store))!.records[0]).toEqual(JSON.parse(original.text).records[0]);
+    expect((await read(store))!.latest!.visibleCups).toBe(5);
+  });
+  it.each([false, true])("confirms persisted append with lost PUT ACK and concurrent advance=%s, preserving original rows", async advance => {
+    const store = new MemoryStore(); const competing = new MemoryStore();
+    await ingest(store, lines[3]);
+    const original = JSON.parse(store.objects.get(key())!.text).records[0];
+    await ingest(competing, line("2026-12-14T18:10:00-07:00", 5, Array(5).fill("pint")));
+    const appended = JSON.parse(competing.objects.get(key())!.text).records[0];
+    const previousEtag = store.objects.get(key())!.etag;
+    store.calls = []; store.readCount = 0;
+    store.putHook = (objectKey, text, expected) => {
+      expect(expected).toBe(previousEtag);
+      store.objects.set(objectKey, { text, etag: `"${hash(text)}"` });
+      if (advance) store.rewrite(objectKey, doc => { doc.records.push(appended); });
+      throw new LedgerStorageError("ledger_storage_write_failed_500", "object_put", 500);
+    };
+    expect((await ingest(store, `  ${lines[4]} \r`)).receipt.days[0].totalStoredReadings).toBe(advance ? 3 : 2);
+    expect(store.calls.map(call => call.type)).toEqual(["read", "put", "read"]);
+    const persisted = store.objects.get(key())!;
+    expect(JSON.parse(persisted.text).records[0]).toEqual(original);
+    expect(JSON.parse(persisted.text).records[1]).toMatchObject({ sourceLine: `  ${lines[4]} \r`, receivedAt: NOW });
+    store.putHook = undefined; store.calls = []; store.readHook = undefined;
+    vi.setSystemTime("2026-12-15T02:00:00.000Z");
+    await ingest(store, lines[4]);
+    expect(store.puts()).toEqual([]);
+    expect(store.objects.get(key())).toEqual(persisted);
+    await ingest(store, line("2026-12-14T18:11:00-07:00", 5, Array(5).fill("pint")));
+    expect((await read(store))!.records).toHaveLength(advance ? 4 : 3);
+    expect((await read(store))!.latest!.visibleCups).toBe(5);
+  });
+  it.each(["timeout", "500"])("reconciles transient post-PUT GET %s in the same call with exactly one additional GET", async mode => {
+    const store = new MemoryStore();
+    store.readHook = (value, count) => {
+      if (count !== 2) return value;
+      if (mode === "500") throw new LedgerStorageError("ledger_storage_read_failed_500", "object_get", 500);
+      throw new DOMException("private signed URL", "TimeoutError");
+    };
+    expect((await ingest(store, lines[4])).receipt.days[0].totalStoredReadings).toBe(1);
+    expect(store.calls.map(call => call.type)).toEqual(["read", "put", "read", "read"]);
+    const original = store.objects.get(key())!;
+    store.calls = []; store.readHook = undefined;
+    vi.setSystemTime("2026-12-15T02:00:00.000Z");
+    await ingest(store, lines[4]);
+    expect(store.puts()).toEqual([]); expect(store.objects.get(key())).toEqual(original);
+  });
+  it("confirms intact concurrent append during the one additional post-PUT GET", async () => {
+    const store = new MemoryStore(); const competing = new MemoryStore();
+    await ingest(competing, line("2026-12-14T18:10:00-07:00"));
+    const appended = JSON.parse(competing.objects.get(key())!.text).records[0];
+    store.readHook = (value, count, objectKey) => {
+      if (count === 2) throw Error("transient_read_failure");
+      if (count === 3) {
+        store.rewrite(objectKey, doc => { doc.records.push(appended); });
+        return store.objects.get(objectKey)!;
+      }
+      return value;
+    };
+    expect((await ingest(store, lines[4])).receipt.days[0].totalStoredReadings).toBe(2);
+    expect(store.calls.map(call => call.type)).toEqual(["read", "put", "read", "read"]);
+  });
+  it.each(["timeout", "403", "missing", "corrupt", "weak", "mismatch"])("never acknowledges %s on the only additional GET or performs more reads/writes", async mode => {
+    const store = new MemoryStore();
+    store.readHook = (value, count) => {
+      if (count === 1) return value;
+      if (count === 2 || mode === "timeout") throw Error("transient_read_failure");
+      if (mode === "403") throw new LedgerStorageError("private forbidden body", "object_get", 403);
+      if (mode === "missing") return null;
+      if (mode === "corrupt") return { ...value!, text: "{" };
+      if (mode === "weak") return { ...value!, etag: 'W/"weak"' };
+      return { ...value!, text: value!.text + " " };
+    };
+    await expect(ingest(store, lines[4])).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+    expect(store.calls.map(call => call.type)).toEqual(["read", "put", "read", "read"]);
+  });
+  it.each(["lost_ack", "transient_get"])("first conditional creation handles %s after initial forbidden GET without another PUT", async mode => {
+    const store = new MemoryStore();
+    store.readHook = (value, count) => {
+      if (count === 1) throw new LedgerStorageError("ledger_storage_read_failed_403", "object_get", 403);
+      if (mode === "transient_get" && count === 2) throw Error("transient_read_failure");
+      return value;
+    };
+    if (mode === "lost_ack") store.putHook = (objectKey, text, expected) => {
+      expect(expected).toBeNull();
+      store.objects.set(objectKey, { text, etag: `"${hash(text)}"` });
+      throw Error("response_lost_after_origin_persisted");
+    };
+    expect((await ingest(store, lines[4])).receipt.readingsPersisted).toBe(1);
+    expect(store.puts()).toHaveLength(1); expect(store.puts()[0].expected).toBeNull();
+    expect(store.calls.map(call => call.type)).toEqual(mode === "lost_ack"
+      ? ["read", "put", "read"] : ["read", "put", "read", "read"]);
+  });
+  it.each(["timeout", "missing", "corrupt"])("first conditional creation with lost ACK and %s readback never confirms or dispatches again", async mode => {
+    const store = new MemoryStore();
+    store.readHook = (value, count) => {
+      if (count === 1) throw new LedgerStorageError("private denied", "object_get", 403);
+      if (mode === "timeout") throw Error("read_timeout");
+      if (mode === "missing") return null;
+      return { ...value!, text: "{" };
+    };
+    store.putHook = (objectKey, text) => {
+      store.objects.set(objectKey, { text, etag: `"${hash(text)}"` });
+      throw Error("response_lost_after_origin_persisted");
+    };
+    await expect(ingest(store, lines[4])).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+    expect(store.calls.map(call => call.type)).toEqual(["read", "put", "read"]);
+  });
+  it.each(["403", "timeout", "missing", "corrupt", "weak", "different_raw", "different_receivedAt", "tenant"])("lost PUT ACK never acknowledges %s reconciliation evidence or retries a second GET", async mode => {
+    const store = new MemoryStore();
+    store.putHook = (objectKey, text) => {
+      store.objects.set(objectKey, { text, etag: `"${hash(text)}"` });
+      throw Error("private_lost_ack");
+    };
+    store.readHook = (value, count) => {
+      if (count === 1) return value;
+      if (mode === "403") throw new LedgerStorageError("ledger_storage_read_failed_403", "object_get", 403);
+      if (mode === "timeout") throw Error("read_timeout");
+      if (mode === "missing") return null;
+      if (mode === "corrupt") return { ...value!, text: "{" };
+      if (mode === "weak") return { ...value!, etag: 'W/"weak"' };
+      const doc = JSON.parse(value!.text);
+      if (mode === "different_raw") {
+        doc.records[0].sourceLine += " "; doc.records[0].sourceLineSha256 = hash(doc.records[0].sourceLine);
+      }
+      if (mode === "different_receivedAt") doc.records[0].receivedAt = "2026-12-15T01:34:00.000Z";
+      if (mode === "tenant") doc.storeId = 2;
+      const text = JSON.stringify(doc);
+      return { text, etag: `"${hash(text)}"` };
+    };
+    await expect(ingest(store, lines[4])).rejects.toBeInstanceOf(VisibleCupReadingsError);
+    expect(store.calls.map(call => call.type)).toEqual(["read", "put", "read"]);
+    const original = store.objects.get(key());
+    store.readHook = undefined; store.putHook = undefined; store.calls = [];
+    await expect(ingest(store, lines[4])).resolves.toMatchObject({ success: true });
+    expect(store.puts()).toEqual([]); expect(store.objects.get(key())).toEqual(original);
+  });
+  it("simultaneous identical ingests both confirm when the first persisted PUT loses its ACK", async () => {
+    const store = new MemoryStore();
+    let lost = false;
+    store.putHook = (objectKey, text, expected) => {
+      if (lost) return;
+      lost = true; expect(expected).toBeNull();
+      store.objects.set(objectKey, { text, etag: `"${hash(text)}"` });
+      throw Error("persisted_put_ack_lost");
+    };
+    const results = await Promise.all([ingest(store, lines[4]), ingest(store, lines[4])]);
+    expect(results[0]).toEqual(results[1]);
+    expect(store.puts()).toHaveLength(2); // The second writer loses its preflight CAS, then replays read-only.
+    expect((await read(store))!.records).toHaveLength(1);
+  });
+  it("simultaneous different scenes receive ACKs even when one persisted PUT loses its response", async () => {
+    const store = new MemoryStore(); let lost = false;
+    const scenes = [line("2026-12-14T18:00:00-07:00", 10, Array(10).fill("pint")),
+      line("2026-12-14T18:01:00-07:00", 10, Array(10).fill("pint"))];
+    store.putHook = (objectKey, text) => {
+      if (lost) return;
+      lost = true;
+      store.objects.set(objectKey, { text, etag: `"${hash(text)}"` });
+      throw Error("response_lost_after_origin_persisted");
+    };
+    const results = await Promise.all(scenes.map(scene => ingest(store, scene)));
+    expect(results.every(result => result.success)).toBe(true);
+    const records = (await read(store))!.records;
+    expect(records.map(record => record.sourceLine)).toEqual(scenes);
+    expect(new Set(records.map(record => record.id)).size).toBe(2);
+  });
+  it("two scenes with 10 visible cups yield latest 10, then a next scene yields latest 5, never a sum", async () => {
+    const store = new MemoryStore();
+    const first = line("2026-12-14T18:00:00-07:00", 10, Array(10).fill("pint"));
+    const second = line("2026-12-14T18:01:00-07:00", 10, Array(10).fill("pint"));
+    await ingest(store, `${first}\n${second}`);
+    expect((await read(store))!.latest!.visibleCups).toBe(10);
+    expect((await read(store))!.records).toHaveLength(2);
+    await ingest(store, line("2026-12-14T18:02:00-07:00", 5, Array(5).fill("pint")));
+    const view = await read(store);
+    expect(view!.latest!.visibleCups).toBe(5);
+    expect(view!.records.map(record => record.visibleCups)).toEqual([10, 10, 5]);
+    expect(view!.physicalDeliveryCount).toBeNull();
+    expect(store.calls.every(call => call.key.startsWith("private/visible-cup-readings/v1/"))).toBe(true);
+  });
+  it.each([
+    ["missing requested identity", (doc: any) => { doc.records.shift(); }],
+    ["changed identity", (doc: any) => {
+      const record = doc.records[0]; record.observedAt = "2026-12-14T17:59:59-07:00";
+      record.sourceLine = line(record.observedAt, record.visibleCups, record.labels);
+      record.sourceLineSha256 = hash(record.sourceLine);
+      record.id = hash(`${DEVICE}/${new Date(record.observedAt).toISOString()}`);
+    }],
+    ["changed cups", (doc: any) => {
+      const record = doc.records[0]; record.visibleCups = 0; record.labels = [];
+      record.sourceLine = line(record.observedAt, record.visibleCups, record.labels);
+      record.sourceLineSha256 = hash(record.sourceLine);
+    }],
+    ["changed labels", (doc: any) => {
+      const record = doc.records[0]; record.labels = ["unknown"];
+      record.sourceLine = line(record.observedAt, record.visibleCups, record.labels);
+      record.sourceLineSha256 = hash(record.sourceLine);
+    }],
+    ["changed equivalent timestamp", (doc: any) => {
+      const record = doc.records[0]; record.observedAt = new Date(record.observedAt).toISOString();
+      record.sourceLine = line(record.observedAt, record.visibleCups, record.labels);
+      record.sourceLineSha256 = hash(record.sourceLine);
+    }],
+    ["changed original raw bytes and hash", (doc: any) => {
+      doc.records[0].sourceLine += " "; doc.records[0].sourceLineSha256 = hash(doc.records[0].sourceLine);
+    }],
+    ["changed original receivedAt", (doc: any) => { doc.records[0].receivedAt = "2026-12-15T01:34:00.000Z"; }],
+    ["invalid unrelated append hash", (doc: any) => { doc.records.at(-1).sourceLineSha256 = "a".repeat(64); }],
+    ["duplicate appended identity", (doc: any) => { doc.records.push(doc.records.at(-1)); }],
+    ["foreign tenant", (doc: any) => { doc.storeId = 2; }],
+    ["foreign device", (doc: any) => { doc.deviceId = OTHER_DEVICE; }],
+    ["wrong business date", (doc: any) => { doc.businessDate = "2026-12-13"; }],
+  ] as const)("never acknowledges a larger readback with %s", async (_name, mutate) => {
+    const store = new MemoryStore(); const competing = new MemoryStore();
+    await ingest(competing, [line("2026-12-14T18:10:00-07:00"), line("2026-12-14T18:11:00-07:00")].join("\n"));
+    const appended = JSON.parse(competing.objects.get(key())!.text).records;
+    store.readHook = value => {
+      if (!value) return null;
+      const doc = JSON.parse(value.text);
+      doc.records.push(...appended); mutate(doc);
+      const text = JSON.stringify(doc);
+      return { text, etag: `"${hash(text)}"` };
+    };
+    await expect(ingest(store, line())).rejects.toBeInstanceOf(VisibleCupReadingsError);
+    expect(store.puts()).toHaveLength(1);
+  });
+  it("never acknowledges an append that dropped a pre-existing row even when all submitted rows remain", async () => {
+    const store = new MemoryStore(); const competing = new MemoryStore();
+    await ingest(store, lines[3]);
+    await ingest(competing, [line("2026-12-14T18:10:00-07:00"), line("2026-12-14T18:11:00-07:00")].join("\n"));
+    const appended = JSON.parse(competing.objects.get(key())!.text).records;
+    store.readHook = value => {
+      if (!value || JSON.parse(value.text).records.length !== 2) return value;
+      const doc = JSON.parse(value.text); doc.records.shift(); doc.records.push(...appended);
+      const text = JSON.stringify(doc);
+      return { text, etag: `"${hash(text)}"` };
+    };
+    await expect(ingest(store, lines[4])).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+    expect(JSON.parse(store.objects.get(key())!.text).records.map((record: any) => record.visibleCups)).toEqual([0, 2]);
+  });
   it.each([undefined, { conditionalPutAtOrigin: true }, { stableObjectIdentity: true }, { conditionalPutAtOrigin: false, stableObjectIdentity: true }])("fails closed without required adapter capabilities (%#)", async capabilities => {
     const store = { read: vi.fn(), compareAndPut: vi.fn(), objectFenceCapabilities: capabilities } as unknown as LocalLedgerBlobStore;
     await expect(ingest(store)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
@@ -375,6 +744,52 @@ describe("strong GET, bounded origin CAS and no false receipts", () => {
     expect(store.objects.has(key())).toBe(false);
     // There is no cross-object transaction; a retry safely completes the batch.
     store.putHook = undefined; expect((await ingest(store)).receipt.readingsPersisted).toBe(5);
+  });
+});
+
+describe("safe optional failure diagnostics, never private causes", () => {
+  it.each([
+    [new LedgerStorageError("ledger_storage_read_failed_403", "object_get", 403), { stage: "object_get", blockerCode: "ledger_storage_read_failed", upstreamStatus: 403 }],
+    [new LedgerStorageError("https://private.invalid/?token=private-secret", "object_get", 403), { stage: "object_get", blockerCode: "ledger_storage_read_failed", upstreamStatus: 403 }],
+    [new Error("Storage signed URL failed (503): private-secret https://private.invalid"), { stage: "presign_get", blockerCode: "storage_signed_url_request_failed", upstreamStatus: 503 }],
+    [new DOMException("private-secret", "TimeoutError"), { stage: "object_get", blockerCode: "request_interrupted" }],
+    [new Error("private-secret https://private.invalid"), { stage: "object_get", blockerCode: "unclassified_failure" }],
+    [new LedgerStorageError("private-secret", "object_get", 999), { stage: "object_get", blockerCode: "unclassified_failure" }],
+  ] as const)("classifies GET failure safely (%#)", async (failure, diagnostic) => {
+    const store = new MemoryStore(); store.readHook = () => { throw failure; };
+    const error = await read(store).catch(error => error);
+    expect(error).toMatchObject({ code: "INTERNAL_SERVER_ERROR", message: "Visible cup readings GET unavailable", diagnostic });
+    expect(Object.keys(error.diagnostic).sort()).toEqual(Object.keys(diagnostic).sort());
+    expect(error.cause).toBeUndefined();
+    expect(JSON.stringify(error)).not.toMatch(/private-secret|private\.invalid|token=/);
+    expect(store.puts()).toEqual([]);
+  });
+  it.each([
+    [new LedgerStorageError("ledger_storage_write_failed_500", "object_put", 500), { stage: "object_put", blockerCode: "ledger_storage_write_failed", upstreamStatus: 500 }],
+    [new LedgerStorageError("private-secret", "object_put", 403), { stage: "object_put", blockerCode: "ledger_storage_write_failed", upstreamStatus: 403 }],
+    [new LedgerStorageError("private-secret", "presign_put", 502), { stage: "presign_put", blockerCode: "ledger_storage_presign_failed", upstreamStatus: 502 }],
+    [new Error("native_rebind_object_fence_cas_ack_unconfirmed"), { stage: "object_put", blockerCode: "native_rebind_object_fence_cas_ack_unconfirmed" }],
+    [new Error("private-secret https://private.invalid/?token=private-secret"), { stage: "object_put", blockerCode: "unclassified_failure" }],
+  ] as const)("preserves safe PUT diagnostic when the independent GET proves no persisted candidate (%#)", async (failure, diagnostic) => {
+    const store = new MemoryStore(); store.putHook = () => { throw failure; };
+    const error = await ingest(store, lines[4]).catch(error => error);
+    expect(error).toMatchObject({ code: "INTERNAL_SERVER_ERROR", message: "Visible cup readings conditional write unconfirmed", diagnostic });
+    expect(Object.keys(error.diagnostic).sort()).toEqual(Object.keys(diagnostic).sort());
+    expect(error.cause).toBeUndefined();
+    expect(JSON.stringify(error)).not.toMatch(/private-secret|private\.invalid|token=/);
+    expect(store.calls.map(call => call.type)).toEqual(["read", "put", "read"]);
+  });
+  it("reports fixed safe validation blockers rather than raw parser or document contents", async () => {
+    const store = new MemoryStore();
+    await expect(ingest(store, "private-secret")).rejects.toMatchObject({ diagnostic: { stage: "reference_validation", blockerCode: "visible_input_invalid" } });
+    store.objects.set(key(), { text: "private-secret", etag: '"strong"' });
+    await expect(read(store)).rejects.toMatchObject({ diagnostic: { stage: "stored_validation", blockerCode: "visible_stored_document_invalid" } });
+    store.objects.clear();
+    await ingest(store, lines[4]);
+    store.rewrite(key(), doc => { doc.records[0].sourceLineSha256 = "a".repeat(64); });
+    await expect(read(store)).rejects.toMatchObject({ diagnostic: { stage: "stored_validation", blockerCode: "visible_stored_integrity_invalid" } });
+    store.rewrite(key(), doc => { doc.storeId = 2; });
+    await expect(read(store)).rejects.toMatchObject({ diagnostic: { stage: "stored_validation", blockerCode: "visible_stored_scope_conflict" } });
   });
 });
 

@@ -18,7 +18,7 @@ import { ComparisonSourcesPanel } from "../components/ComparisonSourcesPanel";
 
 const DAY = "2026-10-31";
 const interval = { startedAt: "2026-10-31T17:00:00.000Z", endedAt: "2026-10-31T18:00:00.000Z" };
-const emptyCategories = { chico_here: null, chico_togo: null, mediano_here: null, mediano_togo: null, pint_togo: null, litro_togo: null };
+const emptyCategories: Record<"chico_here" | "chico_togo" | "mediano_here" | "mediano_togo" | "pint_togo" | "litro_togo", number | null> = { chico_here: null, chico_togo: null, mediano_here: null, mediano_togo: null, pint_togo: null, litro_togo: null };
 function source(sourceKind: "independent_manual_tally" | "shopify_csv", sourceName: string, categories: typeof emptyCategories) {
   return { sourceKind, sourceName, contentSha256: "a".repeat(64), interval, categories, unmapped: sourceKind === "shopify_csv" ? { rowCount: 1, knownNetItemsSold: 1, rowsWithUnknownItemCount: 0, reasons: [{ reason: "not mapped", rowCount: 1, knownNetItemsSold: 1, rowsWithUnknownItemCount: 0 }] } : null, sourceFingerprint: "b".repeat(64) };
 }
@@ -33,7 +33,7 @@ function sourcesView(businessDate = DAY, storeId = 1, availability: "available" 
   };
 }
 const cameraRecord = (businessDate = DAY, storeId = 1) => ({
-  businessDate, storeId, scope: "detector_tracks_not_certified_unique_deliveries", detectedTracks: 8,
+  businessDate, storeId, availability: "available", scope: "detector_tracks_not_certified_unique_deliveries", detectedTracks: 8,
   locallyVerifiedTargets: 3, withoutSameFrameEvidence: 2, ownerExcludedTargets: 1, potentialRepeatedTracks: 0,
   sizeBreakdown: { chico: 1, mediano: 0, pint: 1, litro: 0, unknown: 1 }, receivedAt: "2026-10-31T19:00:00.000Z",
 });
@@ -66,7 +66,7 @@ describe("ComparisonSourcesPanel rendering", () => {
 
   it("shows successful absence distinctly and does not fill missing sources with zeros", () => {
     state.sources.data = sourcesView(DAY, 1, "absent");
-    state.camera.data = null;
+    state.camera.data = {businessDate: DAY, availability: "absent"};
     const html = render();
     expect(html).toContain("No hay documento persistido");
     expect(html).toContain("sin tally manual independiente guardado");
@@ -147,5 +147,30 @@ describe("ComparisonSourcesPanel rendering", () => {
     const html = render();
     expect(html).toContain("Sin asignación confirmada");
     expect(html).toContain("Sin clasificar</p><p class=\"mt-1 font-semibold text-[#24332f]\">2</p>");
+  });
+});
+
+
+describe("comparison camera status compatibility", () => {
+  it("keeps a resolved camera 403 separate from absence and physical/sales data", () => {
+    state.camera.data = {businessDate: DAY, availability: "unavailable", diagnostic: {inbox: {stage: "object_get", upstreamStatus: 403}}};
+    const html = render();
+    expect(html).toContain("Lectura de cámara no verificable");
+    expect(html).not.toContain("Sin registro nativo recibido");
+    expect(html).not.toContain("0 seguimientos");
+    expect(html).not.toContain("8 seguimientos");
+    expect(html).toContain("daily-report.csv");
+  });
+  it("does not consume counters from an older DTO without availability", () => {
+    const old = cameraRecord(); delete (old as any).availability;
+    state.camera.data = old;
+    expect(render()).not.toContain("8 seguimientos de detector");
+  });
+  it.each(["absent", "unavailable"])("rejects a %s camera status from another date", availability => {
+    state.camera.data = {businessDate: "2026-10-30", availability};
+    const html = render();
+    expect(html).toContain("Respuesta nativa de otra tienda o fecha descartada");
+    expect(html).not.toContain("Sin registro nativo recibido");
+    expect(html).not.toContain("Lectura de cámara no verificable");
   });
 });

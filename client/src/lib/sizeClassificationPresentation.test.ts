@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
 vi.mock("@/lib/trpc", () => ({ trpc: { dashboard: {
   localCupLedger: { useQuery: (...args: any[]) => { state.nativeCalls.push(args); return state.native; } },
   glassObservations: { useQuery: (...args: any[]) => { state.glassCalls.push(args); return state.glass; } },
+  visibleCupReadings: { useQuery: () => ({ data: undefined, isLoading: false, isError: false }) },
 } } }));
 import { LocalCupLedgerPanel } from "../components/LocalCupLedgerPanel";
 import { GlassObservations } from "../components/GlassObservations";
@@ -30,7 +31,7 @@ function fixture() {
 function nativeHtml() { return renderToStaticMarkup(React.createElement(LocalCupLedgerPanel, { businessDate: day })); }
 function glassHtml() { return renderToStaticMarkup(React.createElement(GlassObservations, { businessDate: day })); }
 function glassFixture() {
-  return { businessDate: day, total: 2, records: [
+  return { businessDate: day, deviceId, availability: "available", total: 2, records: [
     { eventId: "glass-small", size: "chico", observedAt: at, calibration: true },
     { eventId: "glass-medium", size: "mediano", observedAt: at, calibration: false },
   ] };
@@ -46,7 +47,7 @@ describe("source size presentation does not invent classifications", () => {
     const html = nativeHtml();
     expect(html).toContain("Sin resultado del clasificador de tamaños recibido");
     expect(html).not.toContain("No existe calibración");
-    expect(html).toContain("7 sin tamaño identificado");
+    expect(html).toContain("7 observaciones utilizables sin tamaño identificado");
   });
   it("distinguishes detector-only evidence from a verified unknown", () => {
     state.native.data.records = [{ ...unknownRecord, verification: "detector_track_only" }];
@@ -110,7 +111,7 @@ describe("glass sizes and fetch states are independent of cup capacity classific
     expect(glassHtml()).not.toContain("Aún no hay observaciones");
   });
   it("shows only a verified empty glass response as no registered observations", () => {
-    state.glass = { data: { businessDate: day, total: 0, records: [] }, isLoading: false, isError: false };
+    state.glass = { data: { businessDate: day, deviceId, availability: "available", total: 0, records: [] }, isLoading: false, isError: false };
     expect(glassHtml()).toContain("Aún no hay observaciones");
   });
   it("never mixes another date's glass rows into this date", () => {

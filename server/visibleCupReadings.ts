@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { LedgerConflict, type BlobRead, type LocalLedgerBlobStore } from "./localCupLedgerStorage";
+import { LedgerConflict, LedgerStorageError, type BlobRead, type LocalLedgerBlobStore } from "./localCupLedgerStorage";
+import { localLedgerFailureDiagnostic, type LocalLedgerFailureDiagnostic } from "./localLedgerRouteErrors";
 
 const PROTOCOL = "ojala_visible_cup_readings_v1" as const;
 const AUTHORITY = "visible_snapshot_only" as const;
@@ -19,13 +20,29 @@ export const visibleCupReadingsInput = ingestInputSchema.extend({ apiKey: z.stri
 export type VisibleCupReadingsScope = z.infer<typeof scopeSchema>;
 
 export class VisibleCupReadingsError extends Error {
-  constructor(public readonly code: "BAD_REQUEST" | "CONFLICT" | "INTERNAL_SERVER_ERROR", message: string) {
+  constructor(public readonly code: "BAD_REQUEST" | "CONFLICT" | "INTERNAL_SERVER_ERROR", message: string,
+    public readonly diagnostic?: LocalLedgerFailureDiagnostic) {
     super(message);
     this.name = "VisibleCupReadingsError";
   }
 }
-const fail = (message: string): never => { throw new VisibleCupReadingsError("INTERNAL_SERVER_ERROR", message); };
-const conflict = (): never => { throw new VisibleCupReadingsError("CONFLICT", "Visible cup reading identity conflicts with existing fields"); };
+const fail = (message: string, diagnostic?: LocalLedgerFailureDiagnostic): never => {
+  throw new VisibleCupReadingsError("INTERNAL_SERVER_ERROR", message, diagnostic);
+};
+const conflict = (): never => { throw new VisibleCupReadingsError("CONFLICT", "Visible cup reading identity conflicts with existing fields",
+  { stage: "stored_validation", blockerCode: "visible_reading_identity_conflict" }); };
+
+function storageDiagnostic(error: unknown, stage: "object_get" | "object_put"): LocalLedgerFailureDiagnostic {
+  const diagnostic = localLedgerFailureDiagnostic(error);
+  if (diagnostic.blockerCode === "unclassified_failure" && error instanceof LedgerStorageError) {
+    // Typed adapter metadata can classify opaque errors without inspecting or
+    // retaining their private body. The shared allowlist bounds the HTTP status.
+    const prefix = { object_get: "ledger_storage_read_failed", object_put: "ledger_storage_write_failed", presign_put: "ledger_storage_presign_failed" }[error.stage];
+    const typed = localLedgerFailureDiagnostic(new Error(`${prefix}_${error.status}`));
+    if (typed.stage !== "unknown") return typed;
+  }
+  return { ...diagnostic, stage: diagnostic.stage === "unknown" ? stage : diagnostic.stage };
+}
 
 const observedSchema = z.iso.datetime({ offset: true }).max(128);
 const labelsSchema = z.array(z.string().min(1).max(256).refine(label => label.trim().length > 0)).max(1000);
@@ -54,7 +71,8 @@ type ParsedReading = VisibleCupReading & { businessDate: string };
 
 export function visibleCupReadingsKey(scope: VisibleCupReadingsScope): string {
   const result = scopeSchema.safeParse(scope);
-  if (!result.success) throw new VisibleCupReadingsError("BAD_REQUEST", "Invalid visible cup readings scope");
+  if (!result.success) throw new VisibleCupReadingsError("BAD_REQUEST", "Invalid visible cup readings scope",
+    { stage: "reference_validation", blockerCode: "visible_scope_invalid" });
   const { storeId, deviceId, businessDate } = result.data;
   return `private/visible-cup-readings/v1/store-${storeId}/${deviceId}/${businessDate}.json`;
 }
@@ -95,18 +113,20 @@ function sameReading(a: VisibleCupReading, b: VisibleCupReading): boolean {
 function requireCapabilities(store: LocalLedgerBlobStore) {
   const capabilities = store.objectFenceCapabilities;
   if (capabilities?.conditionalPutAtOrigin !== true || capabilities.stableObjectIdentity !== true) {
-    fail("Visible cup readings require direct-origin conditional writes and stable object identity");
+    fail("Visible cup readings require direct-origin conditional writes and stable object identity",
+      { stage: "configuration", blockerCode: "visible_storage_capability_unavailable" });
   }
 }
 async function get(store: LocalLedgerBlobStore, key: string): Promise<BlobRead | null> {
   let value: BlobRead | null;
   try { value = await store.read(key); }
-  catch { return fail("Visible cup readings GET unavailable"); }
+  catch (error) { return fail("Visible cup readings GET unavailable", storageDiagnostic(error, "object_get")); }
   // The adapter may return null ONLY on a real 404, never a forbidden GET.
   if (value === null) return null;
   if (!value || typeof value.text !== "string" || typeof value.etag !== "string"
     || !/^"[\x21\x23-\x7e\x80-\xff]+"$/.test(value.etag)) {
-    return fail("Visible cup readings strong GET identity unavailable");
+    return fail("Visible cup readings strong GET identity unavailable",
+      { stage: "object_get", blockerCode: "visible_get_identity_unverifiable" });
   }
   return value;
 }
@@ -134,9 +154,11 @@ function parseLines(jsonlText: string, deviceId: string, formatter: Intl.DateTim
 function checkDocument(text: string, scope: VisibleCupReadingsScope, formatter: Intl.DateTimeFormat): Document {
   let document: Document;
   try { document = documentSchema.parse(JSON.parse(text)); }
-  catch { return fail("Stored visible cup readings document is invalid"); }
+  catch { return fail("Stored visible cup readings document is invalid",
+    { stage: "stored_validation", blockerCode: "visible_stored_document_invalid" }); }
   if (document.storeId !== scope.storeId || document.deviceId !== scope.deviceId || document.businessDate !== scope.businessDate) {
-    throw new VisibleCupReadingsError("CONFLICT", "Stored visible cup readings scope conflicts");
+    throw new VisibleCupReadingsError("CONFLICT", "Stored visible cup readings scope conflicts",
+      { stage: "stored_validation", blockerCode: "visible_stored_scope_conflict" });
   }
   try {
     const seen = new Set<string>();
@@ -157,7 +179,8 @@ function checkDocument(text: string, scope: VisibleCupReadingsScope, formatter: 
       }
       seen.add(record.id);
     }
-  } catch { return fail("Stored visible cup reading integrity is invalid"); }
+  } catch { return fail("Stored visible cup reading integrity is invalid",
+    { stage: "stored_validation", blockerCode: "visible_stored_integrity_invalid" }); }
   return document;
 }
 function merge(document: Document, input: ParsedReading[]): Document {
@@ -170,6 +193,67 @@ function merge(document: Document, input: ParsedReading[]): Document {
     if (!previous) records.set(record.id, record);
   }
   return { ...document, records: Array.from(records.values()).sort(compareObservations) };
+}
+
+function confirmReadback(
+  actual: BlobRead | null, expected: Document, candidateText: string,
+  scope: VisibleCupReadingsScope, formatter: Intl.DateTimeFormat,
+  message: string, unchanged?: BlobRead,
+): Document {
+  if (!actual) return fail(message, { stage: "object_get", blockerCode: "visible_readback_missing" });
+  const confirmed = checkDocument(actual.text, scope, formatter);
+  if (actual.text === candidateText && (!unchanged || actual.etag === unchanged.etag)) return confirmed;
+  // The daily object can advance after our CAS (or during a read-only replay).
+  // A fresh strong GET may confirm an append, but never a replacement: every
+  // candidate row, including its original source bytes/hash/receivedAt, remains.
+  // Equal-size byte/ETag drift is not evidence of an independent append.
+  const mismatch = (): never => fail(message, { stage: "stored_validation", blockerCode: "visible_readback_mismatch" });
+  if (confirmed.records.length <= expected.records.length || (unchanged && actual.etag === unchanged.etag)) return mismatch();
+  const records = new Map(confirmed.records.map(record => [record.id, record]));
+  for (const record of expected.records) {
+    const persisted = records.get(record.id);
+    if (!persisted || persisted.observedAt !== record.observedAt || persisted.visibleCups !== record.visibleCups
+      || JSON.stringify(persisted.labels) !== JSON.stringify(record.labels)
+      || persisted.sourceLine !== record.sourceLine || persisted.sourceLineSha256 !== record.sourceLineSha256
+      || persisted.receivedAt !== record.receivedAt) return mismatch();
+  }
+  return confirmed;
+}
+
+function transientGetFailure(error: unknown): boolean {
+  if (!(error instanceof VisibleCupReadingsError) || error.message !== "Visible cup readings GET unavailable") return false;
+  const diagnostic = error.diagnostic;
+  if (!diagnostic) return false;
+  if (diagnostic.upstreamStatus !== undefined) {
+    return diagnostic.upstreamStatus === 408 || diagnostic.upstreamStatus === 429 || diagnostic.upstreamStatus >= 500;
+  }
+  return diagnostic.blockerCode === "unclassified_failure" || diagnostic.blockerCode === "request_interrupted";
+}
+
+async function putAndConfirmReadback(
+  store: LocalLedgerBlobStore, key: string, expectedEtag: string | null,
+  candidate: Document, candidateText: string, scope: VisibleCupReadingsScope, formatter: Intl.DateTimeFormat,
+  writeMessage: string, readbackMessage: string,
+): Promise<{ actual: BlobRead; confirmed: Document }> {
+  let writeFailure: LocalLedgerFailureDiagnostic | undefined;
+  try { await store.compareAndPut(key, candidateText, expectedEtag); }
+  catch (error) {
+    if (error instanceof LedgerConflict) throw error;
+    writeFailure = storageDiagnostic(error, "object_put");
+  }
+  // An uncertain PUT gets exactly one independent GET, never another PUT.
+  // Only an acknowledged PUT permits one additional GET after a transient read
+  // failure. Missing/corrupt/weak or mismatching evidence is never retried here.
+  let actual: BlobRead | null;
+  try { actual = await get(store, key); }
+  catch (error) {
+    if (writeFailure || !transientGetFailure(error)) throw error;
+    actual = await get(store, key);
+  }
+  if (!actual && writeFailure) return fail(writeMessage, writeFailure);
+  const confirmed = confirmReadback(actual, candidate, candidateText, scope, formatter,
+    writeFailure ? writeMessage : readbackMessage);
+  return { actual: actual!, confirmed };
 }
 
 /** Private visible snapshots only: no units, delivery counts, sales or other namespaces. */
@@ -187,7 +271,8 @@ export async function ingestVisibleCupReadings(
     readings = parseLines(envelope.jsonlText, envelope.deviceId, formatter, receivedAt);
   } catch (error) {
     if (error instanceof VisibleCupReadingsError) throw error;
-    throw new VisibleCupReadingsError("BAD_REQUEST", "Invalid visible cup readings file or tenant scope");
+    throw new VisibleCupReadingsError("BAD_REQUEST", "Invalid visible cup readings file or tenant scope",
+      { stage: "reference_validation", blockerCode: "visible_input_invalid" });
   }
   requireCapabilities(store);
   const grouped = new Map<string, ParsedReading[]>();
@@ -203,48 +288,59 @@ export async function ingestVisibleCupReadings(
     const key = visibleCupReadingsKey(scope);
     const empty: Document = { schemaVersion: 1, protocol: PROTOCOL, authority: AUTHORITY, ...scope, records: [] };
     let before: BlobRead | null;
+    let confirmed: Document | undefined;
     try { before = await get(store, key); }
     catch (readError) {
       if (!(readError instanceof VisibleCupReadingsError) || readError.message !== "Visible cup readings GET unavailable") throw readError;
       // An unreadable GET is NOT absence. Origin If-None-Match proves whether a
       // first creation is possible without changing any existing object.
-      const firstText = JSON.stringify(merge(empty, grouped.get(businessDate)!));
-      try { await store.compareAndPut(key, firstText, null); }
+      const first = merge(empty, grouped.get(businessDate)!);
+      const firstText = JSON.stringify(first);
+      try {
+        ({ actual: before, confirmed } = await putAndConfirmReadback(store, key, null, first, firstText, scope, formatter,
+          "Visible cup readings first conditional creation unconfirmed", "Visible cup readings first exact GET readback mismatch"));
+      }
       catch (writeError) {
         if (writeError instanceof LedgerConflict) throw readError;
-        return fail("Visible cup readings first conditional creation unconfirmed");
+        throw writeError;
       }
-      before = await get(store, key);
-      if (!before || before.text !== firstText) return fail("Visible cup readings first exact GET readback mismatch");
     }
     const document = before ? checkDocument(before.text, scope, formatter) : empty;
     merge(document, grouped.get(businessDate)!);
-    pending.push({ scope, key, before, document, empty, input: grouped.get(businessDate)! });
+    pending.push({ scope, key, before, document, empty, input: grouped.get(businessDate)!, confirmed });
   }
   const days: Array<{ businessDate: string; readings: number; totalStoredReadings: number }> = [];
   for (const day of pending) {
+    if (day.confirmed) {
+      days.push({ businessDate: day.scope.businessDate, readings: day.input.length, totalStoredReadings: day.confirmed.records.length });
+      continue;
+    }
     let { before, document } = day;
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
       const next = merge(document, day.input);
       const changed = !before || next.records.length !== document.records.length;
       const candidateText = changed ? JSON.stringify(next) : before!.text;
+      let confirmed: Document;
       if (changed) {
-        try { await store.compareAndPut(day.key, candidateText, before?.etag ?? null); }
+        try {
+          ({ confirmed } = await putAndConfirmReadback(store, day.key, before?.etag ?? null, next, candidateText, day.scope, formatter,
+            "Visible cup readings conditional write unconfirmed", "Visible cup readings exact GET readback mismatch; no receipt confirmed"));
+        }
         catch (error) {
-          if (!(error instanceof LedgerConflict)) return fail("Visible cup readings conditional write unconfirmed");
+          if (!(error instanceof LedgerConflict)) throw error;
           if (attempt === MAX_CAS_ATTEMPTS - 1) {
-            throw new VisibleCupReadingsError("CONFLICT", "Visible cup readings concurrent update limit reached");
+            throw new VisibleCupReadingsError("CONFLICT", "Visible cup readings concurrent update limit reached",
+              { stage: "object_put", blockerCode: "visible_cas_conflict_limit" });
           }
           before = await get(store, day.key);
           document = before ? checkDocument(before.text, day.scope, formatter) : day.empty;
           continue;
         }
+      } else {
+        const actual = await get(store, day.key);
+        confirmed = confirmReadback(actual, next, candidateText, day.scope, formatter,
+          "Visible cup readings exact GET readback mismatch; no receipt confirmed", before!);
       }
-      const actual = await get(store, day.key);
-      if (!actual || actual.text !== candidateText || (!changed && actual.etag !== before!.etag)) {
-        return fail("Visible cup readings exact GET readback mismatch; no receipt confirmed");
-      }
-      const confirmed = checkDocument(actual.text, day.scope, formatter);
       days.push({ businessDate: day.scope.businessDate, readings: day.input.length, totalStoredReadings: confirmed.records.length });
       break;
     }
@@ -265,7 +361,8 @@ export async function readVisibleCupReadings(store: LocalLedgerBlobStore, scope:
   const key = visibleCupReadingsKey(scope);
   let formatter: Intl.DateTimeFormat;
   try { formatter = dayFormatter(timeZone); }
-  catch { throw new VisibleCupReadingsError("BAD_REQUEST", "Invalid visible cup readings timezone"); }
+  catch { throw new VisibleCupReadingsError("BAD_REQUEST", "Invalid visible cup readings timezone",
+    { stage: "reference_validation", blockerCode: "visible_timezone_invalid" }); }
   requireCapabilities(store);
   const actual = await get(store, key);
   if (!actual) return null;

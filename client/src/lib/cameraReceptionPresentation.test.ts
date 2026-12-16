@@ -2,7 +2,7 @@ import React from "react";
 import {renderToStaticMarkup} from "react-dom/server";
 import {describe,it,expect,vi,beforeEach} from "vitest";
 import {readFileSync} from "node:fs";
-import {receptionView} from "../lib/cameraReceptionPresentation";
+import {cameraReceptionStatus,cameraReceptionDiagnosticLabel,receptionView} from "../lib/cameraReceptionPresentation";
 const state=vi.hoisted(()=>({query:{} as any,glass:{} as any,visible:{} as any}));
 vi.mock("@/lib/trpc",()=>({trpc:{dashboard:{localCupLedger:{useQuery:()=>state.query},glassObservations:{useQuery:()=>state.glass},visibleCupReadings:{useQuery:()=>state.visible}}}}));
 import {LocalCupLedgerPanel} from "../components/LocalCupLedgerPanel";
@@ -16,7 +16,7 @@ describe("one authoritative camera size view",()=>{
  it("renders stored values without a manual closing or cloud photo",()=>{const html=render();expect(html).toContain("Registro recibido");expect(html).toContain("6 observaciones con tama");expect(html).toContain("2</td>");expect(html).toContain("4</td>");});
  it("renders confirmed glass trials independently of a missing Frigate row",()=>{
   state.query.data=null;
-  state.glass.data={businessDate:day,total:2,records:[
+  state.glass.data={businessDate:day,deviceId:"38395f07-90c9-4ab4-a47e-a8881a3498fb",availability:"available",total:2,records:[
    {eventId:"glass-a",size:"chico",observedAt:"2026-10-23T20:00:00Z",calibration:true},
    {eventId:"glass-b",size:"mediano",observedAt:"2026-10-23T20:01:00Z",calibration:true}]};
   const html=render();
@@ -149,5 +149,68 @@ describe("latest inbox source and server read presentation",()=>{
   expect(first).toContain("Ver cada detección (2)");expect(first).toContain("Sin evidencia de la misma escena para clasificar tamaño");
   expect(first.match(/source-a/g)).toHaveLength(1);expect(first.match(/source-b/g)).toHaveLength(1);expect(second).toBe(first);
   expect(receptionView(state.query.data,day)).toMatchObject({uniqueDeliveryCount:null});
+ });
+});
+
+describe("camera explicit read availability",()=>{
+ const lastReadAt="2026-10-24T04:42:10.123Z";
+ const denied={stage:"object_get",blockerCode:"ledger_storage_read_failed",upstreamStatus:403};
+ const missing=(availability:"absent"|"unavailable")=>({availability,businessDate:day,deviceId:"device-fixture",lastReadAt});
+ it("renders actual absence without passing a status DTO as a countable snapshot",()=>{
+  state.query.data=missing("absent");
+  const split=cameraReceptionStatus(state.query.data,day);
+  expect(split.data).toBeNull();expect(receptionView(split.data,day).state).toBe("missing");
+  const html=render();
+  expect(html).toContain("Sin registro de detecciones recibido");expect(html).toContain("Ausencia confirmada en inbox y legacy");
+  expect(html).toContain("Esto no significa cero copas");expect(html).toContain("Última lectura:");
+  expect(html).not.toContain("Detecciones registradas");expect(html).not.toContain("Ver cada detección");
+  expect(html).not.toContain('class="p-2">0</td>');expect(html).not.toContain("Registro recibido ·");
+ });
+ it("renders inbox403 plus legacy403 as unavailable, with safe causes and no ledger zeros",()=>{
+  state.query.data={...missing("unavailable"),diagnostic:{inbox:denied,legacy:denied}};
+  const split=cameraReceptionStatus(state.query.data,day);expect(split.data).toBeNull();
+  const html=render();
+  expect(html).toContain("Registro de cámara no disponible");expect(html).toContain("No es ausencia de detecciones ni significa cero copas");
+  expect(html).toContain("Inbox: lectura del objeto; lectura rechazada o fallida; HTTP 403 (acceso denegado)");
+  expect(html).toContain("Legacy: lectura del objeto; lectura rechazada o fallida; HTTP 403 (acceso denegado)");
+  expect(html).toContain("Los holds y datos locales se conservan");expect(html).toContain("Intento de lectura; recepción no confirmada");
+  expect(html).not.toContain("Sin registro de detecciones recibido");expect(html).not.toContain("Detecciones registradas");
+  expect(html).not.toContain('class="p-2">0</td>');expect(html).not.toContain("Registro recibido ·");
+ });
+ it("shows legacy authorization versus inbox read failure and preserves hold diagnosis",()=>{
+  state.query.data={...missing("unavailable"),diagnostic:{
+   inbox:{stage:"object_fence",blockerCode:"native_rebind_ledger_fenced"},
+   legacy:{stage:"presign_get",blockerCode:"storage_signed_url_request_failed",upstreamStatus:403}}};
+  const html=render();expect(html).toContain("hold conservado; requiere conciliación");
+  expect(html).toContain("Legacy: autorización de lectura; autorización de lectura fallida; HTTP 403");
+ });
+ it("renders available native DTO and unknown values exactly as received",()=>{
+  state.query.data={...fixture(),availability:"available",source:"native_evidence_inbox",sourceAuthority:"ingestion_only",inboxAvailability:"received",lastReadAt};
+  const html=render();expect(html).toContain("Registro recibido · último inbox confirmado");
+  expect(html).toContain("3 observaciones utilizables sin tamaño identificado");expect(html).toContain("6 observaciones con tamaño asignado");
+  expect(html).toContain("4</td>");expect(html).toContain("Sin clasificar");
+ });
+ it("shows available legacy fallback with original counts and original inbox denial, never latest",()=>{
+  state.query.data={...fixture(),availability:"available",source:"legacy",sourceAuthority:"native_ledger",inboxAvailability:"unavailable",lastReadAt,diagnostic:{inbox:denied}};
+  const html=render();expect(html).toContain("Inbox no disponible");expect(html).toContain("Causa observada: Inbox: lectura del objeto");
+  expect(html).toContain("HTTP 403 (acceso denegado)");expect(html).toContain("4</td>");
+  expect(html).not.toContain("Registro recibido · último inbox confirmado");
+ });
+ it("keeps available same-day DTO on transient query failure and never claims a current latest read",()=>{
+  state.query.data={...fixture(),availability:"available",source:"native_evidence_inbox",sourceAuthority:"ingestion_only",inboxAvailability:"received",lastReadAt};
+  state.query.error=Error("network");const html=render();
+  expect(html).toContain("Datos conservados; consulta actual sin confirmar");expect(html).toContain("4</td>");
+  expect(html).not.toContain("Registro recibido · último inbox confirmado");
+ });
+ it.each(["absent","unavailable"] as const)("does not mix another date's %s status",availability=>{
+  state.query.data={...missing(availability),businessDate:"2026-10-22",diagnostic:{inbox:denied}};
+  const html=render();expect(html).toContain("otra fecha");expect(html).not.toContain("Ausencia confirmada");
+  expect(html).not.toContain("Causa observada");expect(html).not.toContain("HTTP 403");
+ });
+ it("never echoes arbitrary diagnostic strings, keys, signed URLs or unbounded statuses",()=>{
+  state.query.data={...missing("unavailable"),diagnostic:{inbox:{stage:"https://private.invalid/?key=SECRET",blockerCode:"token=SECRET",upstreamStatus:999}}};
+  const html=render();expect(html).toContain("etapa no identificada; causa no identificada");
+  expect(html).not.toMatch(/SECRET|private\.invalid|token=|HTTP 999/);
+  expect(cameraReceptionDiagnosticLabel({legacy:{stage:"constructor",blockerCode:"__proto__",upstreamStatus:403.5}})).toBe("Legacy: etapa no identificada; causa no identificada");
  });
 });

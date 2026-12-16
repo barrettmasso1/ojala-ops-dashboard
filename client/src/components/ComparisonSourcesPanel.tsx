@@ -74,10 +74,13 @@ export function ComparisonSourcesPanel({ businessDate, storeId, timeZone }: { bu
   const saveShopifyMutation = trpc.dashboard.saveShopifyComparison.useMutation({ onSuccess: async () => { toast.success("Agregados Shopify guardados y leídos de vuelta; el CSV no se conserva."); setFileError(null); await utils.dashboard.comparisonSources.invalidate({ businessDate }); }, onError: error => { setFileError(error.message); toast.error(error.message); } });
 
   const sourceData = matchesSourceScope(sourcesQuery.data, storeId, businessDate) ? sourcesQuery.data : undefined;
-  const cameraAbsent = cameraQuery.data === null && storeId != null;
-  const cameraData = cameraQuery.data?.storeId === storeId && cameraQuery.data?.businessDate === businessDate ? cameraQuery.data : undefined;
+  const cameraStatus = cameraQuery.data;
+  const cameraDayMatches = cameraStatus?.businessDate === businessDate;
+  const cameraAbsent = cameraDayMatches && cameraStatus?.availability === "absent" && storeId != null;
+  const cameraUnavailable = cameraDayMatches && cameraStatus?.availability === "unavailable";
+  const cameraData = cameraStatus?.availability === "available" && cameraStatus.storeId === storeId && cameraDayMatches ? cameraStatus : undefined;
   const sourceScopeMismatch = Boolean(sourcesQuery.data && !sourceData);
-  const cameraScopeMismatch = Boolean(cameraQuery.data && !cameraData);
+  const cameraScopeMismatch = Boolean(cameraStatus && (!cameraDayMatches || (cameraStatus.availability === "available" && cameraStatus.storeId !== storeId)));
   const sourcesStale = Boolean(sourcesQuery.error && sourceData);
   const cameraStale = Boolean(cameraQuery.error && cameraData);
   const sourceReadFailed = Boolean(sourcesQuery.error || sourceData?.availability === "unavailable" || sourceScopeMismatch);
@@ -144,6 +147,7 @@ export function ComparisonSourcesPanel({ businessDate, storeId, timeZone }: { bu
         {cameraStale ? <p role="status" className="mt-2 text-xs text-[#735825]">Respuesta conservada del mismo día; la consulta actual falló.</p> : null}
         {cameraScopeMismatch ? <p role="status" className="mt-2 text-xs text-[#8a4343]">Respuesta nativa de otra tienda o fecha descartada.</p> : null}
         {cameraQuery.error && !cameraData ? <p className="mt-2 text-sm text-[#8a4343]">Lectura fallida; no se puede concluir ausencia ni cero.</p> : null}
+        {cameraUnavailable && !cameraQuery.error ? <p role="status" className="mt-2 text-sm text-[#8a4343]">Lectura de cámara no verificable; no puede concluirse ausencia ni mostrar ceros. Las escenas visibles y las ventas son fuentes separadas.</p> : null}
         {!cameraQuery.error && cameraAbsent ? <p className="mt-2 text-sm text-[#68716b]">Sin registro nativo recibido para esta fecha; no significa cero observaciones.</p> : null}
         {cameraData ? <>
           <p className="mt-2 text-sm text-[#65716b]">{cameraData.detectedTracks} seguimientos de detector; {cameraData.locallyVerifiedTargets} objetivos verificados por CV local. No es conteo de vasos físicos únicos.</p>

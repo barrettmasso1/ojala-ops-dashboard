@@ -1,15 +1,15 @@
 import { storeNativeInboxImage } from "./nativeInboxImageStorage";
 import { readShiftCupCounts, saveShiftCupCounts, ShiftCupCountConflict, validateShiftCupDate } from "./shiftCupCounts";
-import { glassDayView, glassRecordSchema, saveGlassObservation } from "./glassObservations";
+import { glassDayView, readGlassDayStatus, glassRecordSchema, saveGlassObservation } from "./glassObservations";
 import counterSizeCalibration from "./counterSizeCalibration.json";
 import { ingestNativeEvidenceInbox, isNativeEvidenceInboxSource, NativeEvidenceInboxError, nativeEvidenceInboxInput, nativeEvidenceInboxReceiptInput, readNativeEvidenceInboxReceipt } from "./nativeEvidenceInbox";
 import { ingestNativeObservationInbox, NativeObservationInboxError, nativeObservationInboxInput, nativeObservationInboxReceiptInput, readNativeObservationInboxReceipt } from "./nativeObservationInbox";
 import { registerConfirmedObservationInboxLatest } from "./nativeObservationInboxLatest";
-import { readCameraDetectionLedger } from "./cameraDetectionLedger";
+import { readCameraDetectionStatus } from "./cameraDetectionLedger";
 import { ingestVisibleCupReadings, readVisibleCupReadings, VisibleCupReadingsError, visibleCupReadingsInput } from "./visibleCupReadings";
 import {NATIVE_EVIDENCE_PROTOCOL,NATIVE_AUTOMATIC_VALIDATION_PROTOCOL,NATIVE_LOCAL_PROOF_MODEL,nativeEvidenceIdentity,nativeEvidenceUpload,requireEvidenceObservation,validateNativeEvidence,localEvidenceSource,nativeEvidenceReceipt,isNativeLocalEvidenceSource,buildNativeAutomaticValidationProof} from "./nativeLocalEvidence";
 import { LOCAL_LEDGER_PROTOCOL, localLedgerInputSchema, parseLocalLedger } from "./localCupLedger";
-import { localLedgerRouteFailure } from "./localLedgerRouteErrors";
+import { localLedgerFailureDiagnostic, localLedgerRouteFailure } from "./localLedgerRouteErrors";
 import { PlatformVisibleCupReadingsStore, PlatformNativeObservationInboxLatestStore, PlatformNativeEvidenceInboxStore, PlatformGlassStore, PlatformComparisonSourcesStore, PlatformCounterPickupStore, PlatformDirectionalHandoffStore, PlatformLocalLedgerStore, saveLocalLedger, readLocalLedger, readLocalLedgerReceipt, readLocalEvidenceObservation } from "./localCupLedgerStorage";
 import { DIRECTIONAL_HANDOFF_PROTOCOL, DIRECTIONAL_HANDOFF_RECEIPT_PROTOCOL, directionalHandoffInputSchema, readDirectionalHandoffReceipt, readDirectionalHandoffs, saveDirectionalHandoffs } from "./directionalHandoff";
 import { NativeLedgerFenceHoldError } from "./localCupLedgerObjectFence";
@@ -1052,7 +1052,10 @@ export const appRouter = router({
       if(!store){recordCredentialFailure("frigate",clientKey);throw new TRPCError({code:"UNAUTHORIZED",message:"Unauthorized"});}
       clearCredentialFailures("frigate",clientKey);
       try{return await ingestVisibleCupReadings(new PlatformVisibleCupReadingsStore(store.id),{deviceId:input.deviceId,jsonlText:input.jsonlText},store);}
-      catch(error){if(error instanceof VisibleCupReadingsError)throw new TRPCError({code:error.code,message:error.message});
+      catch(error){
+        if (!(error instanceof VisibleCupReadingsError) || error.code === "INTERNAL_SERVER_ERROR")
+          console.warn("[frigate.ingestVisibleCupReadings] persistence unconfirmed", error instanceof VisibleCupReadingsError ? error.diagnostic ?? localLedgerFailureDiagnostic(error) : localLedgerFailureDiagnostic(error));
+        if(error instanceof VisibleCupReadingsError)throw new TRPCError({code:error.code,message:error.message});
         throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings persistence unconfirmed"});}
     }),
     visibleCupReadingsReceipt: publicProcedure.input(z.object({apiKey:z.string().min(1).max(2048),deviceId:z.string().uuid(),businessDate:requiredBusinessDateSchema}).strict()).mutation(async ({ctx,input}) => {
@@ -1061,7 +1064,9 @@ export const appRouter = router({
       if(!store){recordCredentialFailure("frigate",clientKey);throw new TRPCError({code:"UNAUTHORIZED",message:"Unauthorized"});}
       clearCredentialFailures("frigate",clientKey);
       try{return {receipt:await readVisibleCupReadings(new PlatformVisibleCupReadingsStore(store.id),{storeId:store.id,deviceId:input.deviceId,businessDate:input.businessDate},store.timezone)};}
-      catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings readback unavailable"});}
+      catch(error){
+        console.warn("[frigate.visibleCupReadingsReceipt] readback unavailable", error instanceof VisibleCupReadingsError ? error.diagnostic ?? localLedgerFailureDiagnostic(error) : localLedgerFailureDiagnostic(error));
+        throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings readback unavailable"});}
     }),
     localCupObservationInboxReceipt: publicProcedure.input(nativeObservationInboxReceiptInput).mutation(async ({ ctx, input }) => {
       const clientKey = credentialClientKey(ctx.req); enforceCredentialRateLimit("frigate", clientKey);
@@ -1757,10 +1762,12 @@ export const appRouter = router({
           }),
         }));
       }),
-    glassObservations: adminProcedure.input(glassDayInput).query(async ({ctx,input}) => {
+    glassObservations: adminProcedure.input(glassDayInput.strict()).query(async ({ctx,input}) => {
       const store = await getActiveStoreById(ctx.user.storeId);
       if (!store) throw new TRPCError({code: "FORBIDDEN", message: "Store unavailable"});
-      return glassDayView(new PlatformGlassStore(), store.id, input.deviceId, input.businessDate, store.timezone);
+      const result = await readGlassDayStatus(new PlatformGlassStore(), store.id, input.deviceId, input.businessDate, store.timezone);
+      if (result.availability === "unavailable") console.warn("[dashboard.glassObservations] unavailable", result.diagnostic);
+      return result;
     }),
     localCupLedger: adminProcedure
       .input(z.object({businessDate:requiredBusinessDateSchema,deviceId:z.string().uuid()}).strict())
@@ -1768,8 +1775,10 @@ export const appRouter = router({
         const store=await getActiveStoreById(ctx.user.storeId);
         if(!store)throw new TRPCError({code:"FORBIDDEN",message:"Store unavailable"});
         try{
-          return await readCameraDetectionLedger({storeId:store.id,deviceId:input.deviceId,
+          const result = await readCameraDetectionStatus({storeId:store.id,deviceId:input.deviceId,
             businessDate:input.businessDate,timeZone:store.timezone});
+          if (result.diagnostic) console.warn("[dashboard.localCupLedger] read diagnostic", result.diagnostic);
+          return result;
         }
         catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Local detection registry is temporarily unavailable"});}
       }),
@@ -1777,7 +1786,9 @@ export const appRouter = router({
       const store=await getActiveStoreById(ctx.user.storeId);
       if(!store)throw new TRPCError({code:"FORBIDDEN",message:"Store unavailable"});
       try{return await readVisibleCupReadings(new PlatformVisibleCupReadingsStore(store.id),{storeId:store.id,deviceId:input.deviceId,businessDate:input.businessDate},store.timezone);}
-      catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings unavailable"});}
+      catch(error){
+        console.warn("[dashboard.visibleCupReadings] unavailable", error instanceof VisibleCupReadingsError ? error.diagnostic ?? localLedgerFailureDiagnostic(error) : localLedgerFailureDiagnostic(error));
+        throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"Visible cup readings unavailable"});}
     }),
     directionalHandoffs: adminProcedure
       .input(z.object({ businessDate: requiredBusinessDateSchema, deviceId: z.string().uuid() }).strict())

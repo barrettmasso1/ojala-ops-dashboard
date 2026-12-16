@@ -1,7 +1,7 @@
 import { GlassObservations } from "./GlassObservations";
 import { VisibleCupReadingsPanel } from "./VisibleCupReadingsPanel";
 import React from "react";
-import { receptionView } from "@/lib/cameraReceptionPresentation";
+import { cameraReceptionStatus, cameraReceptionDiagnosticLabel, receptionView } from "@/lib/cameraReceptionPresentation";
 import { liveQueryState } from "@/lib/dashboardLiveState";
 import { sizeCategoryValue, LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { trpc } from "@/lib/trpc";
@@ -25,7 +25,9 @@ function formatCameraTimestamp(value:string,timeZone:string) {
 /** This panel never modifies sales, manual records, or certified daily counts. */
 export function LocalCupLedgerPanel({businessDate,timeZone="America/Mazatlan"}:{businessDate:string;timeZone?:string}) {
   const query=trpc.dashboard.localCupLedger.useQuery({businessDate,deviceId:LOCAL_CAMERA_DEVICE_ID},{refetchInterval:5000,refetchOnWindowFocus:true,refetchOnReconnect:true,refetchIntervalInBackground:true,retry:false});
-  const view=receptionView(query.data,businessDate);
+  const status=cameraReceptionStatus(query.data,businessDate);
+  const diagnosticLabel=cameraReceptionDiagnosticLabel(status.diagnostic);
+  const view=receptionView(status.data,businessDate);
   const data=view.data;
   // Optional metadata keeps older ledger DTOs and fixtures readable without claiming inbox confirmation.
   const unclassifiedDetectionRows=data?.records.filter(record=>record.size==="unknown"&&!record.ownerExcluded).length??0;
@@ -34,18 +36,23 @@ export function LocalCupLedgerPanel({businessDate,timeZone="America/Mazatlan"}:{
   const confirmedInbox=nativeInbox && metadata?.sourceAuthority==="ingestion_only" && metadata?.inboxAvailability==="received";
   const preservedDuringError=Boolean(query.error && data);
   const queryState=liveQueryState({isLoading:query.isLoading,hasData:Boolean(data),hasError:Boolean(query.error)});
-  const lastReadLabel=metadata?.lastReadAt==null ? "No informada por el servidor"
-    : typeof metadata.lastReadAt==="string" && /(?:Z|\+00:00)$/.test(metadata.lastReadAt) && Number.isFinite(Date.parse(metadata.lastReadAt))
-      ? formatCameraTimestamp(metadata.lastReadAt,timeZone) : "No verificable";
+  const lastReadAt=metadata?.lastReadAt??status.lastReadAt;
+  const lastReadLabel=lastReadAt==null ? "No informada por el servidor"
+    : typeof lastReadAt==="string" && /(?:Z|\+00:00)$/.test(lastReadAt) && Number.isFinite(Date.parse(lastReadAt))
+      ? formatCameraTimestamp(lastReadAt,timeZone) : "No verificable";
   return <section id="camera-live-data" aria-label="Registro autónomo de detecciones locales" className="rounded-[1.6rem] border border-[#d8e2da] bg-[#f4f8f3] p-5 md:p-6">
     <p className="text-xs uppercase tracking-[0.2em] text-[#52665f]">Detector local · sin IA generativa</p>
-    <h2 className="mt-2 font-serif text-2xl text-[#24332f]">Cámara: detecciones y tamaños recibidos</h2>
+    <h2 className="mt-2 font-serif text-2xl text-[#24332f]">Cámara y tamaños recibidos</h2>
     <p className="mt-3 text-sm leading-6 text-[#56635d]">{businessDate} · Actualización automática cada 5 segundos. Estos registros no dependen del cierre manual. Una detección no demuestra una venta ni una entrega única.</p>
     <GlassObservations businessDate={businessDate} />
     <VisibleCupReadingsPanel businessDate={businessDate} timeZone={timeZone} />
     {query.isLoading && !data?<p className="mt-4 text-sm">Consultando el registro local recibido…</p>:
      query.error && !data?<p role="status" className="mt-4 text-sm text-[#8a4343]">No se pudo verificar la sincronización del registro. Los datos locales se conservan; no se presentan como cero.</p>:
-     !data?<p role="status" className="mt-4 text-sm text-[#805e2f]">{view.state==="wrong_date" ? "La respuesta corresponde a otra fecha; no se mezclan jornadas." : view.state==="invalid" ? "La respuesta de cámara no es verificable; no se sustituyen datos por ceros." : "Sin registro de detecciones recibido para esta fecha. Esto no significa cero copas."}</p>:<>
+     !data?<>
+      <p role="status" className="mt-4 text-sm text-[#805e2f]">{status.availability==="wrong_date" || view.state==="wrong_date" ? "La respuesta corresponde a otra fecha; no se mezclan jornadas." : status.availability==="unavailable" ? "Registro de cámara no disponible: no se pudo verificar su lectura. No es ausencia de detecciones ni significa cero copas. Los holds y datos locales se conservan." : view.state==="invalid" ? "La respuesta de cámara no es verificable; no se sustituyen datos por ceros." : "Sin registro de detecciones recibido para esta fecha. Esto no significa cero copas."}</p>
+      {status.availability==="unavailable" && diagnosticLabel && <p className="mt-2 text-xs text-[#805e2f]">Causa observada: {diagnosticLabel}.</p>}
+      {(status.availability==="absent" || status.availability==="unavailable") && <p className="mt-2 text-xs text-[#66706a]">Última lectura: {lastReadLabel} · {timeZone}. {status.availability==="absent" ? "Ausencia confirmada en inbox y legacy; no es un conteo físico." : "Intento de lectura; recepción no confirmada."}</p>}
+     </>:<>
       <div className="mt-4 flex flex-wrap gap-2" aria-label="Estado del registro recibido">
        <span className="rounded-full border border-[#c4d6c9] bg-white px-3 py-2 text-sm">{preservedDuringError ? "Datos conservados; consulta actual sin confirmar" : confirmedInbox ? "Registro recibido · último inbox confirmado" : "Registro recibido · sin confirmación del último inbox"}</span>
        <span className="rounded-full border border-[#c4d6c9] bg-white px-3 py-2 text-sm">Consulta: {queryState === "live" ? "recibiendo" : queryState === "stale" ? "último dato conservado" : queryState === "offline" ? "sin conexión" : "consultando"}</span>
@@ -55,6 +62,7 @@ export function LocalCupLedgerPanel({businessDate,timeZone="America/Mazatlan"}:{
       </div>
       <p className="mt-3 text-sm text-[#52665f]">Origen: {nativeInbox ? "inbox nativo (native_evidence_inbox)" : "registro legacy"}. Autoridad: {metadata?.sourceAuthority==="ingestion_only" ? "solo recepción (ingestion_only); no validación ni aprobación" : metadata?.sourceAuthority==="native_ledger" ? "ledger nativo (native_ledger); no confirma la recepción del inbox" : "no informada; sin confirmación del inbox"}.</p>
       {metadata?.inboxAvailability==="unavailable" && <p role="status" className="mt-3 text-sm text-[#805e2f]">Inbox no disponible: no se pudo confirmar el último inbox. Estos datos no son una lectura confirmada del último inbox; no se sustituyen por ceros.</p>}
+      {metadata?.inboxAvailability==="unavailable" && diagnosticLabel && <p className="mt-2 text-xs text-[#805e2f]">Causa observada: {diagnosticLabel}.</p>}
       {metadata?.inboxAvailability==="absent" && <p role="status" className="mt-3 text-sm text-[#805e2f]">Sin índice de inbox confirmado para esta fecha. El registro mostrado no confirma el último inbox; la ausencia del índice no prueba ausencia de revisiones ni significa cero observaciones.</p>}
       {preservedDuringError && <p role="alert" className="mt-3 text-sm text-[#8a4343]">La última consulta falló. Se conservan abajo los últimos datos recibidos de esta fecha, no una lectura actualizada.</p>}
       <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
