@@ -14,7 +14,7 @@ import ReviewedCountImport from "@/components/ReviewedCountImport";
 import { buildDailyOperations } from "@/lib/dailyOperations";
 import { buildDirectionalHandoffPanelModel } from "@/lib/directionalHandoffPresentation";
 import { buildCounterPickupPanelModel } from "@/lib/counterPickupPresentation";
-import { LIVE_CAMERA_REFRESH_MS, dashboardDateHref, latestSuccessfulQueryAt, liveQueryState, resolveDashboardDate, responseMatchesBusinessDate } from "@/lib/dashboardLiveState";
+import { LIVE_CAMERA_QUERY_OPTIONS, LIVE_CAMERA_REFRESH_MS, dashboardDateHref, latestSuccessfulQueryAt, liveQueryState, resolveDashboardDate, responseMatchesBusinessDate } from "@/lib/dashboardLiveState";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { getLoginUrl } from "@/const";
 import { normalizeGelatoFlavorName } from "@/lib/gelatoFlavorAliases";
@@ -667,7 +667,7 @@ function HandoffVisualEvidenceOverviewPanel({
             ))}
           </div>
           {stale ? <p role="alert" className="mt-5 rounded-xl border border-[#ead4d4] bg-[#fff5f5] px-4 py-3 text-sm leading-6 text-[#8a4343]">La consulta de fotos falló; se conservan las últimas miniaturas del mismo día y no se presentan como cero.</p> : null}
-          <p className="mt-5 text-sm leading-6 text-[#65716b]">Última consulta exitosa: {formatDateTime(lastSuccessfulQueryAt, timeZone)} · Última recepción de imágenes: {formatDateTime(summary.latestReceivedAt, timeZone)} · {timeZone}. La consulta se actualiza automáticamente cada 5 segundos. La recepción del dispositivo se muestra por separado del estado de consulta.</p>
+          <p className="mt-5 text-sm leading-6 text-[#65716b]">Última consulta exitosa: {formatDateTime(lastSuccessfulQueryAt, timeZone)} · Última recepción de imágenes: {formatDateTime(summary.latestReceivedAt, timeZone)} · {timeZone}. La consulta se actualiza automáticamente cada segundo. La recepción del dispositivo se muestra por separado del estado de consulta.</p>
           {summary.thumbnails.length > 0 ? (
             <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
               {summary.thumbnails.map(thumbnail => (
@@ -973,11 +973,9 @@ export default function ManagerDashboard() {
   const dailyQuery = trpc.dashboard.daily.useQuery(
     { businessDate: selectedDate },
     {
+      ...LIVE_CAMERA_QUERY_OPTIONS,
       enabled: isAdmin,
-      refetchOnWindowFocus: true,
-      refetchOnReconnect: true,
-      refetchInterval: isAdmin && isOverviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
-      refetchIntervalInBackground: true,
+      refetchInterval: isAdmin && (isOverviewRoute || isInventoryWorkspaceRoute || isHistoryRoute) ? LIVE_CAMERA_REFRESH_MS : false,
     }
   );
   const trendQuery = trpc.dashboard.salesTrend.useQuery({ days: 28 }, { enabled: isAdmin, refetchOnWindowFocus: false });
@@ -989,35 +987,33 @@ export default function ManagerDashboard() {
   const openingChecklistQuery = trpc.dashboard.checklistQuestions.useQuery({ checklistType: "opening" }, { enabled: isAdmin, refetchOnWindowFocus: false });
   const closingChecklistQuery = trpc.dashboard.checklistQuestions.useQuery({ checklistType: "closing" }, { enabled: isAdmin, refetchOnWindowFocus: false });
   const notesQuery = trpc.dashboard.recentNotes.useQuery({ limit: 10 }, { enabled: isAdmin, refetchOnWindowFocus: false });
-  const submissionHistoryQuery = trpc.dashboard.submissionHistory.useQuery({ businessDate: selectedDate }, { enabled: isAdmin, refetchOnWindowFocus: false });
+  const submissionHistoryQuery = trpc.dashboard.submissionHistory.useQuery({ businessDate: selectedDate }, {
+    ...LIVE_CAMERA_QUERY_OPTIONS,
+    enabled: isAdmin,
+    refetchInterval: isAdmin && isHistoryRoute ? LIVE_CAMERA_REFRESH_MS : false,
+  });
   const handoffVisualEventsQuery = trpc.dashboard.handoffVisualEvents.useQuery(
     { businessDate: selectedDate, status: "all", limit: 100 },
     {
+      ...LIVE_CAMERA_QUERY_OPTIONS,
       enabled: isAdmin && isHandoffReviewRoute,
-      refetchOnWindowFocus: true,
-      refetchOnReconnect: true,
       refetchInterval: isAdmin && isHandoffReviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
-      refetchIntervalInBackground: true,
     }
   );
   const handoffVisualEvidenceOverviewQuery = trpc.dashboard.handoffVisualEvidenceOverview.useQuery(
     { businessDate: selectedDate },
     {
+      ...LIVE_CAMERA_QUERY_OPTIONS,
       enabled: isAdmin && isOverviewRoute,
-      refetchOnWindowFocus: true,
-      refetchOnReconnect: true,
       refetchInterval: isAdmin && isOverviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
-      refetchIntervalInBackground: true,
     }
   );
   const directionalHandoffsQuery = trpc.dashboard.directionalHandoffs.useQuery(
     { businessDate: selectedDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
     {
+      ...LIVE_CAMERA_QUERY_OPTIONS,
       enabled: isAdmin && isOverviewRoute,
-      refetchOnWindowFocus: true,
-      refetchOnReconnect: true,
       refetchInterval: isAdmin && isOverviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
-      refetchIntervalInBackground: true,
     }
   );
   const directionalQueryState = directionalHandoffsQuery.isLoading && !directionalHandoffsQuery.data
@@ -1039,11 +1035,9 @@ export default function ManagerDashboard() {
   const counterPickupsQuery = trpc.dashboard.counterPickups.useQuery(
     { businessDate: selectedDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
     {
+      ...LIVE_CAMERA_QUERY_OPTIONS,
       enabled: isAdmin && isOverviewRoute,
-      refetchOnWindowFocus: true,
-      refetchOnReconnect: true,
       refetchInterval: isAdmin && isOverviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
-      refetchIntervalInBackground: true,
     }
   );
   const counterPickupRegistryUnavailable = counterPickupsQuery.data?.availability === "unavailable";

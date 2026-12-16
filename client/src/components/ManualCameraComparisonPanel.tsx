@@ -3,6 +3,7 @@ import { Link } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { buildManualCameraComparison } from "@/lib/manualCameraComparison";
+import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 
 function display(value: number | null | undefined) {
   return value == null ? "No disponible" : String(value);
@@ -16,7 +17,7 @@ function signed(value: number | null) {
 export function ManualCameraComparisonPanel({ businessDate }: { businessDate: string }) {
   const query = trpc.dashboard.manualCameraComparison.useQuery(
     { businessDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
-    { refetchInterval: 5000, refetchOnWindowFocus: true, refetchOnReconnect: true, refetchIntervalInBackground: true, retry: false },
+    LIVE_CAMERA_QUERY_OPTIONS,
   );
   const data = query.data ? buildManualCameraComparison(query.data) : null;
   const preserved = Boolean(query.error && data);
@@ -27,7 +28,7 @@ export function ManualCameraComparisonPanel({ businessDate }: { businessDate: st
         <div>
           <p className="text-xs uppercase tracking-[0.2em] text-[#52665f]">Comparativa operativa · {businessDate}</p>
           <h2 className="mt-3 font-serif text-3xl text-[#1f2b27]">Cierre declarado por personal y cámara</h2>
-          <p className="mt-3 max-w-4xl text-sm leading-6 text-[#65716b]">El EOD conserva unidades declaradas por personal y no es tally manual independiente. La cámara nativa conserva observaciones; no son ventas, entregas ni vasos físicos deduplicados. La actualización es automática cada 5 segundos y no modifica registros.</p>
+          <p className="mt-3 max-w-4xl text-sm leading-6 text-[#65716b]">El EOD conserva unidades declaradas por personal y no es tally manual independiente. La cámara nativa conserva observaciones; no son ventas, entregas ni vasos físicos deduplicados. La consulta es automática cada segundo y no modifica registros.</p>
         </div>
         {preserved && <span role="status" className="w-fit rounded-full border border-[#e5d3a8] bg-[#fff7e5] px-4 py-2 text-sm text-[#735825]">Datos conservados; la consulta actual no se confirmó.</span>}
       </div>

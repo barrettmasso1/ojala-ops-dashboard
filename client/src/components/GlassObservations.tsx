@@ -1,6 +1,7 @@
 import React from "react";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { trpc } from "@/lib/trpc";
+import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 
 const clock = new Intl.DateTimeFormat("es-MX", { timeZone: "America/Mazatlan", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const glassLabels = { chico: "Chico", mediano: "Mediano" } as const;
@@ -41,7 +42,7 @@ export function glassObservationsView(candidate: unknown, businessDate: string, 
 
 export function GlassObservations({ businessDate }: { businessDate: string }) {
   const query = trpc.dashboard.glassObservations.useQuery({ businessDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
-    { refetchInterval: 5000, refetchOnWindowFocus: true, refetchOnReconnect: true, refetchIntervalInBackground: true, retry: false });
+    LIVE_CAMERA_QUERY_OPTIONS);
   const candidate = query.data;
   const view = glassObservationsView(candidate, businessDate);
   const data = view.state === "available" ? view : undefined;
@@ -58,6 +59,7 @@ export function GlassObservations({ businessDate }: { businessDate: string }) {
     : "Sin historial de vidrio recibido para esta fecha. La consulta no permite verificar observaciones.";
   return <section id="copas-de-vidrio" className="my-4 rounded-2xl border border-[#ccd9ce] bg-white p-4">
     <h3 className="font-serif text-xl">Copas de vidrio junto a la vitrina</h3>
+    <p className="mt-2 text-xs text-[#52665f]">Consulta automática cada segundo; se muestran únicamente observaciones recibidas.</p>
     {queryFailed && <p role="status" className="text-sm">No se pudo actualizar el historial de vidrio.{data ? " Se conservan los últimos datos recibidos de esta fecha; no es una lectura actualizada." : " No hay un conteo verificable para esta consulta."}</p>}
     {!data ? status && <p role="status" className="text-sm">{status}</p> : data.total === 0 ?
       <p className="text-sm">Aún no hay observaciones de vidrio registradas en el documento de esta fecha. Esto no mide cuántas copas hay en la escena.</p> :

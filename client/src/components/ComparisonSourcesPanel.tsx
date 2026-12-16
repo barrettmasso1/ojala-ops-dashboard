@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import type { ComparisonCategory, ComparisonSourcesView } from "../../../server/comparisonSources";
 import { trpc } from "@/lib/trpc";
 import { sizeCategoryValue } from "@/lib/localLedgerPresentation";
+import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 import { businessDateForStoreInstant, buildManualComparisonDraft, COMPARISON_CATEGORY_LABELS, comparisonViewMatchesScope, intervalsHaveExactCommonCoverage, parseOptionalNonNegativeInteger, storeLocalDateTimeToIso } from "@/lib/comparisonSourcesUi";
 
 const CATEGORY_KEYS: ComparisonCategory[] = ["chico_here", "chico_togo", "mediano_here", "mediano_togo", "pint_togo", "litro_togo"];
@@ -59,8 +60,8 @@ export function ComparisonSourcesPanel({ businessDate, storeId, timeZone }: { bu
   const [manual, setManual] = useState<SourceForm>(emptyForm);
   const [shopify, setShopify] = useState({ sourceName: "", startedAt: "", endedAt: "" });
   const [fileError, setFileError] = useState<string | null>(null);
-  const sourcesQuery = trpc.dashboard.comparisonSources.useQuery({ businessDate }, { enabled: storeId != null, refetchInterval: 5000, refetchOnWindowFocus: true, refetchOnReconnect: true, refetchIntervalInBackground: true, retry: false });
-  const cameraQuery = trpc.dashboard.localCupLedger.useQuery({ businessDate, deviceId: "38395f07-90c9-4ab4-a47e-a8881a3498fb" }, { enabled: storeId != null, refetchInterval: 5000, refetchOnWindowFocus: true, refetchOnReconnect: true, refetchIntervalInBackground: true, retry: false });
+  const sourcesQuery = trpc.dashboard.comparisonSources.useQuery({ businessDate }, { ...LIVE_CAMERA_QUERY_OPTIONS, enabled: storeId != null });
+  const cameraQuery = trpc.dashboard.localCupLedger.useQuery({ businessDate, deviceId: "38395f07-90c9-4ab4-a47e-a8881a3498fb" }, { ...LIVE_CAMERA_QUERY_OPTIONS, enabled: storeId != null });
   useEffect(() => {
     setManual(emptyForm());
     setShopify({ sourceName: "", startedAt: "", endedAt: "" });

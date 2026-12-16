@@ -2,7 +2,7 @@ import { GlassObservations } from "./GlassObservations";
 import { VisibleCupReadingsPanel } from "./VisibleCupReadingsPanel";
 import React from "react";
 import { cameraReceptionStatus, cameraReceptionDiagnosticLabel, receptionView } from "@/lib/cameraReceptionPresentation";
-import { liveQueryState } from "@/lib/dashboardLiveState";
+import { LIVE_CAMERA_QUERY_OPTIONS, liveQueryState } from "@/lib/dashboardLiveState";
 import { sizeCategoryValue, LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { trpc } from "@/lib/trpc";
 const labels={chico:"Chico (4 oz)",mediano:"Mediano (8 oz)",pint:"Pint",litro:"Litro",unknown:"Sin clasificar"} as const;
@@ -24,7 +24,7 @@ function formatCameraTimestamp(value:string,timeZone:string) {
 
 /** This panel never modifies sales, manual records, or certified daily counts. */
 export function LocalCupLedgerPanel({businessDate,timeZone="America/Mazatlan"}:{businessDate:string;timeZone?:string}) {
-  const query=trpc.dashboard.localCupLedger.useQuery({businessDate,deviceId:LOCAL_CAMERA_DEVICE_ID},{refetchInterval:5000,refetchOnWindowFocus:true,refetchOnReconnect:true,refetchIntervalInBackground:true,retry:false});
+  const query=trpc.dashboard.localCupLedger.useQuery({businessDate,deviceId:LOCAL_CAMERA_DEVICE_ID},LIVE_CAMERA_QUERY_OPTIONS);
   const status=cameraReceptionStatus(query.data,businessDate);
   const diagnosticLabel=cameraReceptionDiagnosticLabel(status.diagnostic);
   const view=receptionView(status.data,businessDate);
@@ -43,7 +43,7 @@ export function LocalCupLedgerPanel({businessDate,timeZone="America/Mazatlan"}:{
   return <section id="camera-live-data" aria-label="Registro autónomo de detecciones locales" className="rounded-[1.6rem] border border-[#d8e2da] bg-[#f4f8f3] p-5 md:p-6">
     <p className="text-xs uppercase tracking-[0.2em] text-[#52665f]">Detector local · sin IA generativa</p>
     <h2 className="mt-2 font-serif text-2xl text-[#24332f]">Cámara y tamaños recibidos</h2>
-    <p className="mt-3 text-sm leading-6 text-[#56635d]">{businessDate} · Actualización automática cada 5 segundos. Estos registros no dependen del cierre manual. Una detección no demuestra una venta ni una entrega única.</p>
+    <p className="mt-3 text-sm leading-6 text-[#56635d]">{businessDate} · Consulta automática cada segundo. La detección y el envío dependen de Beelink; se muestra lo recibido. Estos registros no dependen del cierre manual. Una detección no demuestra una venta ni una entrega única.</p>
     <GlassObservations businessDate={businessDate} />
     <VisibleCupReadingsPanel businessDate={businessDate} timeZone={timeZone} />
     {query.isLoading && !data?<p className="mt-4 text-sm">Consultando el registro local recibido…</p>:

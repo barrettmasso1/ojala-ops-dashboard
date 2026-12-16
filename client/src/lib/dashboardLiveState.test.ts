@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  LIVE_CAMERA_QUERY_OPTIONS,
+  LIVE_CAMERA_REFRESH_MS,
   advanceTodayMode,
   dashboardDateHref,
   latestSuccessfulQueryAt,
@@ -9,6 +11,17 @@ import {
 } from "./dashboardLiveState";
 
 describe("live dashboard date and connectivity state", () => {
+  it("shares one-second read polling, background updates and reconnect recovery without immediate retry loops", () => {
+    expect(LIVE_CAMERA_REFRESH_MS).toBe(1000);
+    expect(LIVE_CAMERA_QUERY_OPTIONS).toEqual({
+      refetchInterval: 1000,
+      refetchIntervalInBackground: true,
+      refetchOnWindowFocus: true,
+      refetchOnReconnect: true,
+      retry: false,
+    });
+  });
+
   it("keeps an unqualified dashboard on today even when today's data is absent", () => {
     expect(resolveDashboardDate(null, "2026-10-25")).toEqual({ date: "2026-10-25", explicit: false, mode: "today" });
     expect(resolveDashboardDate("2026-10-24", "2026-10-25")).toEqual({ date: "2026-10-24", explicit: true, mode: "history" });

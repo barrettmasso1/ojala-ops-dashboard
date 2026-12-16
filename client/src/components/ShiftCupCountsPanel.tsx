@@ -1,13 +1,14 @@
 import { useState, type FormEvent } from "react";
 import { trpc } from "@/lib/trpc";
 import { shiftCupSizes, totalShiftCupCounts, type ShiftCupCounts, type ShiftCupSize } from "@shared/shiftCupCounts";
+import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 
 const labels = { chico: "Chico", mediano: "Mediano", pint: "Pint", litro: "Litro" };
 type Draft = { revision: string | null; values: Record<ShiftCupSize, string> };
 
 export function ShiftCupCountsPanel({ businessDate }: { businessDate: string }) {
   const utils = trpc.useUtils();
-  const query = trpc.dashboard.shiftCupCounts.useQuery({ businessDate }, { refetchInterval: 15000 });
+  const query = trpc.dashboard.shiftCupCounts.useQuery({ businessDate }, LIVE_CAMERA_QUERY_OPTIONS);
   const save = trpc.dashboard.saveShiftCupCounts.useMutation();
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saved, setSaved] = useState(false);
@@ -49,6 +50,7 @@ export function ShiftCupCountsPanel({ businessDate }: { businessDate: string }) 
     <section aria-label="Ventas por tamaño durante el turno" className="rounded-2xl border border-[#d8e2da] bg-white p-5">
       <h2 className="font-serif text-2xl text-[#1f2b27]">Ventas por tamaño durante el turno</h2>
       <p className="text-sm text-[#52665f]">Conteo manual acumulado del {businessDate}. Guardarlo mantiene abierto el turno.</p>
+      <p className="mt-2 text-xs text-[#52665f]">Consulta automática cada segundo. Los valores sin guardar se conservan y no se envían automáticamente.</p>
       {confirmed && <p className="mt-3 font-medium">Total registrado: {totalShiftCupCounts(confirmed.record.counts)} vasos</p>}
       {query.isPending && <p role="status">Consultando conteo manual…</p>}
       {query.isError && <p role="alert">No se pudo consultar el conteo manual. {canCreateIfAbsent && "Puedes registrar el primer conteo si la fecha aún está vacía."}</p>}

@@ -1,17 +1,18 @@
 import { trpc } from "@/lib/trpc";
-import { LIVE_CAMERA_REFRESH_MS } from "@/lib/dashboardLiveState";
+import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { formatVisibleCupTimestamp, visibleCupSizeLabel } from "@/lib/visibleCupReadingsPresentation";
 
 export function BeelinkPickupPanel({ businessDate, timeZone }: { businessDate: string; timeZone: string }) {
   const { data, error, isLoading } = trpc.dashboard.beelinkPickups.useQuery(
     { businessDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
-    { refetchInterval: LIVE_CAMERA_REFRESH_MS, refetchIntervalInBackground: true, retry: false },
+    LIVE_CAMERA_QUERY_OPTIONS,
   );
   const report = data?.businessDate === businessDate && data.deviceId === LOCAL_CAMERA_DEVICE_ID ? data : null;
   return (
     <section className="rounded-2xl border border-[#d8e2da] bg-white p-5" aria-label="Entregas provisionales de Beelink">
       <h3 className="font-serif text-xl text-[#24332f]">Entregas provisionales · Beelink</h3>
+      <p className="mt-2 text-xs text-[#52665f]">Consulta automática cada segundo. La hora de observación depende del emisor.</p>
       {error && <p className="mt-2 text-sm" role="status">
         {report ? "Consulta fallida. Se muestra la última lectura recibida." : "Registro de entregas no disponible."}
       </p>}

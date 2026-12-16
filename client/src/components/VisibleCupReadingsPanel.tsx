@@ -1,6 +1,7 @@
 import React from "react";
 import { trpc } from "@/lib/trpc";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
+import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 import {
   VISIBLE_CUP_SIZES,
   formatVisibleCupTimestamp,
@@ -18,13 +19,7 @@ export function VisibleCupReadingsPanel({
 }) {
   const query = trpc.dashboard.visibleCupReadings.useQuery(
     { businessDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
-    {
-      refetchInterval: 5000,
-      refetchIntervalInBackground: true,
-      refetchOnWindowFocus: true,
-      refetchOnReconnect: true,
-      retry: false,
-    }
+    LIVE_CAMERA_QUERY_OPTIONS
   );
   const wrongDate = Boolean(
     query.data && query.data.businessDate !== businessDate
@@ -49,8 +44,7 @@ export function VisibleCupReadingsPanel({
         Copas visibles · lecturas de Beelink
       </h3>
       <p className="mt-2 text-sm text-[#52665f]">
-        Fecha seleccionada: {businessDate} · Actualización automática cada 5
-        segundos.
+        Fecha seleccionada: {businessDate} · Consulta automática cada segundo.
       </p>
       <p className="mt-2 text-xs leading-5 text-[#66706a]">
         Fuente separada: visible-cups.jsonl · ojala_visible_cup_readings_v1.

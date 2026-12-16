@@ -461,13 +461,13 @@ describe("real visible cup panel rendering", () => {
     expect(html).not.toContain("23:59:59");
     expect(formatVisibleCupTimestamp("not-a-time", zone)).toBe("No informada");
   });
-  it("uses the existing admin query with date/device scope and five-second focus/reconnect/background polling", () => {
+  it("uses the existing admin query with date/device scope and one-second focus/reconnect/background polling", () => {
     render();
     expect(state.useQuery).toHaveBeenCalledTimes(1);
     expect(state.useQuery).toHaveBeenCalledWith(
       { businessDate: day, deviceId: LOCAL_CAMERA_DEVICE_ID },
       {
-        refetchInterval: 5000,
+        refetchInterval: 1000,
         refetchIntervalInBackground: true,
         refetchOnWindowFocus: true,
         refetchOnReconnect: true,

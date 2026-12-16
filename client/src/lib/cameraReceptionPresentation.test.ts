@@ -25,7 +25,7 @@ describe("one authoritative camera size view",()=>{
   expect(html).toContain("Mediano</td>");
   expect(html.match(/Prueba confirmada/g)).toHaveLength(2);
  });
- it("shows server read time separately from receipt, without relabeling client cache time",()=>{const html=render();expect(html).toContain("Última lectura: No informada por el servidor");expect(html).toContain("Última recepción:");expect(html).not.toContain("Última consulta exitosa");expect(html).toContain("Actualización automática cada 5 segundos");});
+ it("shows server read time separately from receipt, without relabeling client cache time",()=>{const html=render();expect(html).toContain("Última lectura: No informada por el servidor");expect(html).toContain("Última recepción:");expect(html).not.toContain("Última consulta exitosa");expect(html).toContain("Consulta automática cada segundo");expect(html).toContain("La detección y el envío dependen de Beelink");});
  it("does not claim missing categories are waiting for transport",()=>{const html=render();expect(html).toContain("Sin asignaci");expect(html).not.toContain("Pint</td><td class=\"p-2\">Pendiente");});
  it("separates exclusions and missing same-scene evidence",()=>{const html=render();expect(html).toContain("Excluidos por tu revisi");expect(html).toContain("Sin evidencia de la misma escena");});
  it("never turns missing data into a zero",()=>{state.query.data=null;const html=render();expect(html).toContain("Sin registro de detecciones recibido");expect(html).not.toContain("Registro recibido</span>");});

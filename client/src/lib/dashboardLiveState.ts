@@ -1,4 +1,13 @@
-export const LIVE_CAMERA_REFRESH_MS = 5_000;
+export const LIVE_CAMERA_REFRESH_MS = 1_000;
+
+/** Read-only polling. Detection and ingestion cadence remain device-owned. */
+export const LIVE_CAMERA_QUERY_OPTIONS = {
+  refetchInterval: LIVE_CAMERA_REFRESH_MS,
+  refetchIntervalInBackground: true,
+  refetchOnWindowFocus: true,
+  refetchOnReconnect: true,
+  retry: false,
+} as const;
 
 const BUSINESS_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
