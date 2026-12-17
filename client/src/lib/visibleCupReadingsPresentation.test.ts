@@ -89,7 +89,7 @@ function history(html: string) {
 
 beforeEach(() => {
   state.useQuery.mockReset();
-  state.useQuery.mockImplementation(() => state.query);
+  state.useQuery.mockImplementation(() => ({ ...state.query, error: state.query.error ?? null, isSuccess: !state.query.error && !state.query.isLoading, isError: Boolean(state.query.error), isFetching: Boolean(state.query.isFetching) }));
   state.query = { error: null, isLoading: false, isFetching: false };
   setScenes([record("scene-b", 2, ["pint", "sin etiqueta"])]);
 });
@@ -372,12 +372,12 @@ describe("real visible cup panel rendering", () => {
     expect(html).not.toContain("Sin lecturas visibles confirmadas");
   });
   it("retains same-day data while refetching without claiming a new server reading", () => {
+    const before = render();
     state.query.isFetching = true;
     const html = render();
     expect(total(html)).toBe("2");
-    expect(html).toContain(
-      "Actualizando lecturas; se conserva la última escena recibida"
-    );
+    expect(html).toBe(before);
+    expect(html).not.toContain("Actualizando lecturas");
     expect(history(html)).toContain("scene-b");
     expect(html).not.toContain('role="alert"');
   });

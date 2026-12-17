@@ -303,8 +303,8 @@ export function compactCameraStatus(input: {
       ? "Retrasado · último dato conservado"
       : "Retrasado · lectura no verificada";
   if (!input.hasData)
-    return input.isLoading || input.isFetching
+    return input.isLoading
       ? "Consultando…"
       : "Sin observación recibida";
-  return input.isFetching ? "Actualizando…" : "Último dato recibido";
+  return "Último dato recibido";
 }

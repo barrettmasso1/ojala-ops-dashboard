@@ -2,6 +2,7 @@ import React from "react";
 import { trpc } from "@/lib/trpc";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
+import { useSettledQueryView } from "@/lib/settledQueryView";
 import {
   VISIBLE_CUP_SIZES,
   formatVisibleCupTimestamp,
@@ -21,17 +22,18 @@ export function VisibleCupReadingsPanel({
     { businessDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
     LIVE_CAMERA_QUERY_OPTIONS
   );
+  const read = useSettledQueryView(`${businessDate}:${LOCAL_CAMERA_DEVICE_ID}`, query);
   const wrongDate = Boolean(
-    query.data && query.data.businessDate !== businessDate
+    read.data && read.data.businessDate !== businessDate
   );
   const wrongDevice = Boolean(
-    query.data && query.data.deviceId !== LOCAL_CAMERA_DEVICE_ID
+    read.data && read.data.deviceId !== LOCAL_CAMERA_DEVICE_ID
   );
-  const data = !wrongDate && !wrongDevice ? query.data : null;
+  const data = !wrongDate && !wrongDevice ? read.data : null;
   const latest = data?.latest;
   const latestTotal = visibleCupTotal(latest?.visibleCups);
   const breakdown = latest ? visibleCupSizeBreakdown(latest) : null;
-  const preservedDuringError = Boolean(query.error && data);
+  const preservedDuringError = Boolean(read.error && data);
   const time = (value: string | null | undefined) =>
     formatVisibleCupTimestamp(value, timeZone);
 
@@ -53,11 +55,11 @@ export function VisibleCupReadingsPanel({
         del inbox ni reclasifica tracks. Sin clasificar se incluye en el total
         de la escena, no en un total diario.
       </p>
-      {query.isLoading && !data ? (
+      {read.status === "initial" && !data ? (
         <p role="status" className="mt-3 text-sm">
           Consultando lecturas visibles…
         </p>
-      ) : query.error && !data ? (
+      ) : read.error && !data ? (
         <p role="status" className="mt-3 text-sm text-[#8a4343]">
           No se pudo verificar la recepción de lecturas visibles para esta
           fecha. No se presenta como cero.
@@ -79,11 +81,6 @@ export function VisibleCupReadingsPanel({
               Consulta actual sin confirmar; se conservan las lecturas recibidas
               de esta fecha. El total mostrado es el último dato conservado, no
               una lectura actualizada.
-            </p>
-          ) : query.isFetching ? (
-            <p role="status" className="mt-3 text-sm text-[#52665f]">
-              Actualizando lecturas; se conserva la última escena recibida
-              mientras se consulta el servidor.
             </p>
           ) : null}
           {latest && breakdown ? (

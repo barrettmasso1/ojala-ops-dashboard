@@ -139,8 +139,8 @@ beforeEach(() => {
   state.visible = { data: visible(), isLoading: false, isFetching: false };
   state.pickups = { data: pickups(), isLoading: false, isFetching: false };
   state.session = { data: { storeId: 1 }, isLoading: false };
-  state.visibleHook.mockReset().mockImplementation(() => state.visible);
-  state.pickupHook.mockReset().mockImplementation(() => state.pickups);
+  state.visibleHook.mockReset().mockImplementation(() => ({ ...state.visible, error: state.visible.error ?? null, isSuccess: !state.visible.error && !state.visible.isLoading, isError: Boolean(state.visible.error), isFetching: Boolean(state.visible.isFetching) }));
+  state.pickupHook.mockReset().mockImplementation(() => ({ ...state.pickups, error: state.pickups.error ?? null, isSuccess: !state.pickups.error && !state.pickups.isLoading, isError: Boolean(state.pickups.error), isFetching: Boolean(state.pickups.isFetching) }));
   state.sessionHook.mockReset().mockImplementation(() => state.session);
 });
 
@@ -541,7 +541,7 @@ describe("SSR compact camera states and layout contract", () => {
     "keeps cards, status slots and five rows mounted for %s without fabricated zeros",
     condition => {
       state.visible = {
-        data: null,
+        data: condition === "loading" ? undefined : null,
         isLoading: condition === "loading",
         error: condition === "error" ? new Error("private") : null,
       };
@@ -642,6 +642,8 @@ describe("SSR compact camera states and layout contract", () => {
       expect(html).not.toMatch(/spinner|animate-spin/);
     }
     expect(total(after, "visible")).toBe(total(before, "visible"));
+    expect(after).toBe(before);
+    expect(after).not.toContain("Actualizando");
   });
 });
 

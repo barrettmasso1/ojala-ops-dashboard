@@ -2,6 +2,7 @@ import React, { useId, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
+import { useSettledQueryView } from "@/lib/settledQueryView";
 import {
   VISIBLE_CUP_SIZES,
   formatVisibleCupTimestamp,
@@ -179,10 +180,12 @@ export function CompactCameraPanel({
   const pickupQuery = trpc.dashboard.beelinkPickups.useQuery(input, options);
   const scope = { ...input, timeZone, storeId };
   const scopeKey = compactCameraScopeKey(scope);
+  const visibleRead = useSettledQueryView(scopeKey, visibleQuery);
+  const pickupRead = useSettledQueryView(scopeKey, pickupQuery);
   const view = buildCompactCameraPresentation({
     scope,
-    visible: visibleQuery.data,
-    pickups: pickupQuery.data,
+    visible: visibleRead.data,
+    pickups: pickupRead.data,
   });
   const [savedHistory, setSavedHistory] = useState<HistoryState>(() =>
     initialHistory(scopeKey)
@@ -208,15 +211,15 @@ export function CompactCameraPanel({
   const recent = view.rows.slice(0, 5);
   const visibleStatus = compactCameraStatus({
     hasData: Boolean(view.latest),
-    hasError: Boolean(visibleQuery.error || session.error),
-    isLoading: visibleQuery.isLoading || session.isLoading,
+    hasError: Boolean(visibleRead.error || session.error),
+    isLoading: visibleRead.status === "initial" || session.isLoading,
     isFetching: visibleQuery.isFetching,
     rejected: view.visibleRejected,
   });
   const pickupStatus = compactCameraStatus({
     hasData: Boolean(view.pickups),
-    hasError: Boolean(pickupQuery.error || session.error),
-    isLoading: pickupQuery.isLoading || session.isLoading,
+    hasError: Boolean(pickupRead.error || session.error),
+    isLoading: pickupRead.status === "initial" || session.isLoading,
     isFetching: pickupQuery.isFetching,
     rejected: view.pickupsRejected,
   });
@@ -365,15 +368,13 @@ export function CompactCameraPanel({
           aria-live="off"
           className="mt-1 line-clamp-1 h-5 text-xs leading-5 text-[#805e2f]"
         >
-          {visibleQuery.error ||
-          pickupQuery.error ||
+          {visibleRead.error ||
+          pickupRead.error ||
           session.error ||
           view.visibleRejected ||
           view.pickupsRejected
             ? "Retrasado · solo se muestran datos confirmados de esta tienda y fecha."
-            : visibleQuery.isFetching || pickupQuery.isFetching
-              ? "Actualizando; las filas permanecen disponibles."
-              : "Últimas entradas recibidas, ordenadas por hora de escena o cruce."}
+            : "Últimas entradas recibidas, ordenadas por hora de escena o cruce."}
         </p>
         {/* Keep the subtree and scroll element mounted while collapsed or fetching. */}
         <div
