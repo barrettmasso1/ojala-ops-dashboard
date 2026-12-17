@@ -2,7 +2,7 @@ import React, { useId, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
-import { useSettledQueryView } from "@/lib/settledQueryView";
+import { selectConfirmedCameraData, useConfirmedCameraQueryView } from "@/lib/cameraQueryData";
 import {
   VISIBLE_CUP_SIZES,
   formatVisibleCupTimestamp,
@@ -175,13 +175,13 @@ export function CompactCameraPanel({
   const options = { ...LIVE_CAMERA_QUERY_OPTIONS, enabled: storeId != null };
   const visibleQuery = trpc.dashboard.visibleCupReadings.useQuery(
     input,
-    options
+    { ...options, select: selectConfirmedCameraData }
   );
-  const pickupQuery = trpc.dashboard.beelinkPickups.useQuery(input, options);
+  const pickupQuery = trpc.dashboard.beelinkPickups.useQuery(input, { ...options, select: selectConfirmedCameraData });
   const scope = { ...input, timeZone, storeId };
   const scopeKey = compactCameraScopeKey(scope);
-  const visibleRead = useSettledQueryView(scopeKey, visibleQuery);
-  const pickupRead = useSettledQueryView(scopeKey, pickupQuery);
+  const visibleRead = useConfirmedCameraQueryView(scopeKey, visibleQuery, scope);
+  const pickupRead = useConfirmedCameraQueryView(scopeKey, pickupQuery, scope);
   const view = buildCompactCameraPresentation({
     scope,
     visible: visibleRead.data,

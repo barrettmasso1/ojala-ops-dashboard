@@ -55,7 +55,7 @@ describe("forward provisional crossing acceptance with isolated storage", () => 
   it("reconciles a lost acknowledgement after the first crossing and accepts the second without duplicating the first", async () => {
     const memory = isolatedStore();
     memory.loseNextAcknowledgement();
-    await expect(saveBeelinkPickups(memory.store, report([pint], 1), tenant)).rejects.toThrow("isolated transient read failure");
+    await expect(saveBeelinkPickups(memory.store, report([pint], 1), tenant)).resolves.toMatchObject({ total: 1, events: [pint] });
     expect(memory.writes).toBe(1);
     const receipt = await readBeelinkPickups(memory.store, scope, tenant);
     expect(receipt).toMatchObject({ total: 1, events: [pint] });

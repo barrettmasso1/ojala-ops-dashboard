@@ -7,6 +7,7 @@ import {
   type BlobRead,
   type LocalLedgerBlobStore,
 } from "./localCupLedgerStorage";
+import { localLedgerFailureDiagnostic } from "./localLedgerRouteErrors";
 
 export const BEELINK_PICKUP_PROTOCOL = "ojala_beelink_pickup_readings_v1";
 const timestamp = z.iso.datetime({ offset: true }).max(64);
@@ -79,9 +80,54 @@ function receipt(document: Stored) {
   return { ...document, total: document.events.length, authority: "provisional_local_pickups" as const };
 }
 
+/** API errors contain only fixed text and allowlisted metadata, never storage bodies. */
+export function beelinkPickupRouteError(error: unknown, operation: "submit" | "receipt") {
+  if (error instanceof TRPCError && (error.code === "BAD_REQUEST" || error.code === "CONFLICT")) {
+    return new TRPCError({ code: error.code, message: error.code === "BAD_REQUEST"
+      ? "Invalid pickup observation" : "Pickup identity or version conflict; reconcile the exact receipt" });
+  }
+  const diagnostic = localLedgerFailureDiagnostic(error);
+  const message = operation === "submit"
+    ? "Pickup storage unavailable; no receipt confirmed"
+    : "Pickup receipt unavailable; no receipt confirmed";
+  return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: message +
+    " [stage=" + diagnostic.stage + "; blocker=" + diagnostic.blockerCode +
+    (diagnostic.upstreamStatus === undefined ? "" : "; upstream_status=" + diagnostic.upstreamStatus) + "]" });
+}
+
 export async function readBeelinkPickups(store: LocalLedgerBlobStore, scope: Scope, tenant: Tenant) {
   const document = checked(await store.read(key(scope, tenant)), scope, tenant);
   return document ? receipt(document) : null;
+}
+
+function retryableRead(error: unknown) {
+  if (error instanceof LedgerStorageError) {
+    return error.stage === "object_get" && (error.status === undefined ||
+      error.status === 408 || error.status === 429 || error.status >= 500);
+  }
+  const diagnostic = localLedgerFailureDiagnostic(error);
+  return diagnostic.stage === "unknown";
+}
+
+/** A PUT, even with a lost reply, is followed only by bounded independent GETs.
+ * Validation/missing evidence/403 never permits another PUT or a fabricated ACK. */
+async function confirmPickupWrite(store: LocalLedgerBlobStore, location: string, candidate: Stored, tenant: Tenant) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let actual: BlobRead | null;
+    try {
+      actual = await store.read(location);
+    } catch (error) {
+      if (attempt === 2 || !retryableRead(error)) throw error;
+      continue;
+    }
+    const confirmed = checked(actual, candidate, tenant);
+    if (!confirmed || Date.parse(confirmed.observedAt) < Date.parse(candidate.observedAt) ||
+        !matches(candidate.events, new Map(confirmed.events.map(item => [item.id, item])))) {
+      throw new Error("beelink_pickup_readback_unconfirmed");
+    }
+    return receipt(confirmed);
+  }
+  throw new Error("beelink_pickup_readback_unconfirmed");
 }
 
 export async function saveBeelinkPickups(store: LocalLedgerBlobStore, report: Report, tenant: Tenant) {
@@ -94,8 +140,7 @@ export async function saveBeelinkPickups(store: LocalLedgerBlobStore, report: Re
     try {
       before = await store.read(location);
     } catch (error) {
-      // Object storage may return 403 for an absent private object. Only
-      // conditional creation is safe while the existing content is unreadable.
+      // Unreadable is NOT absent. If-None-Match at origin is the only safe first creation.
       if (attempt !== 0 || !(error instanceof LedgerStorageError) ||
           error.stage !== "object_get" || error.status !== 403) throw error;
       before = null;
@@ -118,20 +163,18 @@ export async function saveBeelinkPickups(store: LocalLedgerBlobStore, report: Re
       events: Array.from(known.values()).sort((left, right) => Date.parse(left.at) - Date.parse(right.at) || left.id.localeCompare(right.id)),
     };
     storedSchema.parse(document);
-    let writeError: unknown;
     try {
       await store.compareAndPut(location, JSON.stringify(document), before?.etag ?? null);
     } catch (error) {
-      writeError = error;
+      // Only a definite CAS rejection permits a new candidate/write attempt.
+      if (error instanceof LedgerConflict) {
+        if (attempt === 2) throw new TRPCError({ code: "CONFLICT", message: "Concurrent pickup update" });
+        continue;
+      }
+      // An uncertain PUT must be reconciled without a second PUT.
+      return confirmPickupWrite(store, location, document, tenant);
     }
-    const confirmed = checked(await store.read(location), report, tenant);
-    if (confirmed && Date.parse(confirmed.observedAt) >= observationTime &&
-        matches(report.events, new Map(confirmed.events.map(item => [item.id, item])))) {
-      return receipt(confirmed);
-    }
-    if (!(writeError instanceof LedgerConflict)) {
-      throw writeError ?? new Error("beelink_pickup_readback_unconfirmed");
-    }
+    return confirmPickupWrite(store, location, document, tenant);
   }
   throw new TRPCError({ code: "CONFLICT", message: "Concurrent pickup update" });
 }

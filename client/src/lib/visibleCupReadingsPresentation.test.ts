@@ -2,6 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LOCAL_CAMERA_DEVICE_ID } from "./localLedgerPresentation";
+import { selectConfirmedCameraData } from "./cameraQueryData";
 import {
   formatVisibleCupTimestamp,
   visibleCupSizeBreakdown,
@@ -18,6 +19,7 @@ type TestReading = {
   sourceLine: string;
 };
 type TestData = {
+  storeId: number;
   businessDate: string;
   deviceId: string;
   records: TestReading[];
@@ -35,7 +37,8 @@ type TestQuery = {
 const state = vi.hoisted(() => ({ query: {} as TestQuery, useQuery: vi.fn() }));
 // Only the external tRPC hook is mocked. Helpers and ReactDOMServer render are real.
 vi.mock("@/lib/trpc", () => ({
-  trpc: { dashboard: { visibleCupReadings: { useQuery: state.useQuery } } },
+  trpc: { auth: { me: { useQuery: () => ({ data: { storeId: 1 }, isSuccess: true, error: null }) } },
+    dashboard: { visibleCupReadings: { useQuery: state.useQuery } } },
 }));
 import { VisibleCupReadingsPanel } from "../components/VisibleCupReadingsPanel";
 
@@ -63,6 +66,7 @@ function record(
 }
 function setScenes(records: TestReading[], latest = records.at(-1) ?? null) {
   state.query.data = {
+    storeId: 1,
     businessDate: day,
     deviceId: LOCAL_CAMERA_DEVICE_ID,
     records,
@@ -291,7 +295,7 @@ describe("real visible cup panel rendering", () => {
     setScenes([foreign]);
     state.query.data!.businessDate = "2026-12-13";
     const html = render();
-    expect(html).toContain("otra fecha o dispositivo");
+    expect(html).toContain("No se pudo verificar la recepción");
     expect(total(html)).toBeUndefined();
     for (const value of [
       foreign.id,
@@ -314,7 +318,7 @@ describe("real visible cup panel rendering", () => {
   it("never displays the selected day using records from a different device", () => {
     state.query.data!.deviceId = "00000000-0000-4000-8000-000000000002";
     const html = render();
-    expect(html).toContain("otra fecha o dispositivo");
+    expect(html).toContain("No se pudo verificar la recepción");
     expect(total(html)).toBeUndefined();
     expect(html).not.toContain("scene-b");
   });
@@ -472,6 +476,8 @@ describe("real visible cup panel rendering", () => {
         refetchOnWindowFocus: true,
         refetchOnReconnect: true,
         retry: false,
+        enabled: true,
+        select: selectConfirmedCameraData,
       }
     );
   });

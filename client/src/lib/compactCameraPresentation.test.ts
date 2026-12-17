@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LIVE_CAMERA_QUERY_OPTIONS } from "./dashboardLiveState";
+import { selectConfirmedCameraData } from "./cameraQueryData";
 import { LOCAL_CAMERA_DEVICE_ID } from "./localLedgerPresentation";
 import {
   anchoredCameraHistory,
@@ -516,10 +517,12 @@ describe("SSR compact camera states and layout contract", () => {
     expect(state.visibleHook).toHaveBeenCalledWith(expected, {
       ...LIVE_CAMERA_QUERY_OPTIONS,
       enabled: true,
+      select: selectConfirmedCameraData,
     });
     expect(state.pickupHook).toHaveBeenCalledWith(expected, {
       ...LIVE_CAMERA_QUERY_OPTIONS,
       enabled: true,
+      select: selectConfirmedCameraData,
     });
     expect(LIVE_CAMERA_QUERY_OPTIONS.refetchInterval).toBe(1000);
   });
@@ -705,11 +708,13 @@ describe("persistent AST polling and mounted-history contract", () => {
     }
     visit(ast);
     expect(cameraCalls).toHaveLength(2);
-    for (const call of cameraCalls)
-      expect(call.arguments.map(arg => arg.getText(ast))).toEqual([
-        "input",
-        "options",
-      ]);
+    for (const call of cameraCalls) {
+      expect(call.arguments[0].getText(ast)).toBe("input");
+      const options = call.arguments[1];
+      expect(ts.isObjectLiteralExpression(options)).toBe(true);
+      expect(options.getText(ast)).toMatch(/\.\.\.options/);
+      expect(options.getText(ast)).toMatch(/select:\s*selectConfirmedCameraData/);
+    }
     expect(hasSharedPolicy).toBe(true);
     expect(hasMountedHiddenHistory).toBe(true);
     expect(keys).toContain("{row.key}");

@@ -2,7 +2,7 @@ import React from "react";
 import { trpc } from "@/lib/trpc";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
 import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
-import { useSettledQueryView } from "@/lib/settledQueryView";
+import { selectConfirmedCameraData, useConfirmedCameraQueryView } from "@/lib/cameraQueryData";
 import {
   VISIBLE_CUP_SIZES,
   formatVisibleCupTimestamp,
@@ -18,11 +18,14 @@ export function VisibleCupReadingsPanel({
   businessDate: string;
   timeZone: string;
 }) {
+  const session = trpc.auth.me.useQuery(undefined, { retry: false, refetchOnWindowFocus: true });
+  const storeId = session.data?.storeId;
+  const scope = { storeId, businessDate, deviceId: LOCAL_CAMERA_DEVICE_ID };
   const query = trpc.dashboard.visibleCupReadings.useQuery(
     { businessDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
-    LIVE_CAMERA_QUERY_OPTIONS
+    { ...LIVE_CAMERA_QUERY_OPTIONS, enabled: storeId != null, select: selectConfirmedCameraData }
   );
-  const read = useSettledQueryView(`${businessDate}:${LOCAL_CAMERA_DEVICE_ID}`, query);
+  const read = useConfirmedCameraQueryView(`${storeId ?? "no-store"}:${businessDate}:${LOCAL_CAMERA_DEVICE_ID}`, query, scope);
   const wrongDate = Boolean(
     read.data && read.data.businessDate !== businessDate
   );
