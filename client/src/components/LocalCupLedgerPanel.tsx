@@ -23,7 +23,7 @@ function formatCameraTimestamp(value:string,timeZone:string) {
 }
 
 /** This panel never modifies sales, manual records, or certified daily counts. */
-export function LocalCupLedgerPanel({businessDate,timeZone="America/Mazatlan"}:{businessDate:string;timeZone?:string}) {
+export function LocalCupLedgerPanel({businessDate,timeZone="America/Mazatlan",showVisibleReadings=true}:{businessDate:string;timeZone?:string;showVisibleReadings?:boolean}) {
   const query=trpc.dashboard.localCupLedger.useQuery({businessDate,deviceId:LOCAL_CAMERA_DEVICE_ID},LIVE_CAMERA_QUERY_OPTIONS);
   const status=cameraReceptionStatus(query.data,businessDate);
   const diagnosticLabel=cameraReceptionDiagnosticLabel(status.diagnostic);
@@ -45,7 +45,7 @@ export function LocalCupLedgerPanel({businessDate,timeZone="America/Mazatlan"}:{
     <h2 className="mt-2 font-serif text-2xl text-[#24332f]">Cámara y tamaños recibidos</h2>
     <p className="mt-3 text-sm leading-6 text-[#56635d]">{businessDate} · Consulta automática cada segundo. La detección y el envío dependen de Beelink; se muestra lo recibido. Estos registros no dependen del cierre manual. Una detección no demuestra una venta ni una entrega única.</p>
     <GlassObservations businessDate={businessDate} />
-    <VisibleCupReadingsPanel businessDate={businessDate} timeZone={timeZone} />
+    {showVisibleReadings && <VisibleCupReadingsPanel businessDate={businessDate} timeZone={timeZone} />}
     {query.isLoading && !data?<p className="mt-4 text-sm">Consultando el registro local recibido…</p>:
      query.error && !data?<p role="status" className="mt-4 text-sm text-[#8a4343]">No se pudo verificar la sincronización del registro. Los datos locales se conservan; no se presentan como cero.</p>:
      !data?<>
