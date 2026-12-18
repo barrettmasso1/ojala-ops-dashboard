@@ -14,7 +14,7 @@ import ReviewedCountImport from "@/components/ReviewedCountImport";
 import { buildDailyOperations } from "@/lib/dailyOperations";
 import { buildDirectionalHandoffPanelModel } from "@/lib/directionalHandoffPresentation";
 import { buildCounterPickupPanelModel } from "@/lib/counterPickupPresentation";
-import { LIVE_CAMERA_QUERY_OPTIONS, LIVE_CAMERA_REFRESH_MS, dashboardDateHref, latestSuccessfulQueryAt, liveQueryState, resolveDashboardDate, responseMatchesBusinessDate } from "@/lib/dashboardLiveState";
+import { LIVE_CAMERA_QUERY_OPTIONS, LIVE_CAMERA_REFRESH_MS, advanceTodayMode, dashboardDateHref, latestSuccessfulQueryAt, liveQueryState, resolveDashboardDate, responseMatchesBusinessDate } from "@/lib/dashboardLiveState";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { getLoginUrl } from "@/const";
 import { normalizeGelatoFlavorName } from "@/lib/gelatoFlavorAliases";
@@ -865,13 +865,14 @@ export default function ManagerDashboard() {
   const timeZone = storeContext.data?.timezone ?? PACIFIC_TIME_ZONE;
   const utils = trpc.useUtils();
   const [liveNow, setLiveNow] = useState(() => new Date());
-  const [selectedDate, setSelectedDate] = useState(() => resolveDashboardDate(requestedBusinessDate, todayValue()).date);
+  const [daySelection, setDaySelection] = useState(() =>
+    resolveDashboardDate(requestedBusinessDate, getBusinessDate(liveNow, timeZone))
+  );
   const [hoursRangeStart, setHoursRangeStart] = useState(() => getPacificSundayWeekStart(todayValue()));
   const [hoursRangeEnd, setHoursRangeEnd] = useState(todayValue());
   const currentPacificDateLabel = useMemo(() => formatBusinessCalendarDate(liveNow, "en-US", timeZone), [liveNow, timeZone]);
   const currentPacificTimeLabel = useMemo(() => formatBusinessTime(liveNow, "en-US", timeZone), [liveNow, timeZone]);
   const currentPacificDateTimeLabel = useMemo(() => `${currentPacificDateLabel} · ${currentPacificTimeLabel}`, [currentPacificDateLabel, currentPacificTimeLabel]);
-  const [hasExplicitDateSelection, setHasExplicitDateSelection] = useState(() => resolveDashboardDate(requestedBusinessDate, todayValue()).explicit);
   const [inventoryDashboardView, setInventoryDashboardView] = useState<ManagerInventoryView>("product");
   const [inventoryForm, setInventoryForm] = useState({
     id: undefined as number | undefined,
@@ -916,14 +917,18 @@ export default function ManagerDashboard() {
 
   const isAdmin = user?.role === "admin";
   const maxBusinessDate = getBusinessDate(liveNow, timeZone);
+  const selectedDate = advanceTodayMode({
+    selectedDate: daySelection.date,
+    today: maxBusinessDate,
+    explicit: daySelection.explicit,
+  });
+  const hasExplicitDateSelection = selectedDate < maxBusinessDate;
 
   useEffect(() => {
     if (!storeContext.data) return;
     const today = getBusinessDate(new Date(), storeContext.data.timezone);
     const requestedDate = requestedDashboardBusinessDate(search);
-    const resolution = resolveDashboardDate(requestedDate, today);
-    setSelectedDate(resolution.date);
-    setHasExplicitDateSelection(resolution.explicit);
+    setDaySelection(resolveDashboardDate(requestedDate, today));
     setHoursRangeEnd(today);
     setHoursRangeStart(getPacificSundayWeekStart(today));
   }, [search, storeContext.data?.timezone]);
@@ -935,12 +940,6 @@ export default function ManagerDashboard() {
   }, [isAdmin, loading, setLocation, user]);
 
   useEffect(() => {
-    if (!hasExplicitDateSelection && selectedDate !== maxBusinessDate) {
-      setSelectedDate(maxBusinessDate);
-    } else if (selectedDate > maxBusinessDate) {
-      setSelectedDate(maxBusinessDate);
-    }
-
     if (hoursRangeEnd > maxBusinessDate) {
       setHoursRangeEnd(maxBusinessDate);
     }
@@ -952,11 +951,24 @@ export default function ManagerDashboard() {
     if (inventoryForm.lastCountDate && inventoryForm.lastCountDate > maxBusinessDate) {
       setInventoryForm(current => ({ ...current, lastCountDate: maxBusinessDate }));
     }
-  }, [hasExplicitDateSelection, hoursRangeEnd, hoursRangeStart, inventoryForm.lastCountDate, maxBusinessDate, selectedDate]);
+  }, [hoursRangeEnd, hoursRangeStart, inventoryForm.lastCountDate, maxBusinessDate]);
 
   useEffect(() => {
-    const interval = window.setInterval(() => setLiveNow(new Date()), LIVE_CAMERA_REFRESH_MS);
-    return () => window.clearInterval(interval);
+    let timer: number;
+    function syncClock() {
+      const now = new Date();
+      setLiveNow(now);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(syncClock, 60_000 - now.getTime() % 60_000);
+    }
+    syncClock();
+    window.addEventListener("focus", syncClock);
+    document.addEventListener("visibilitychange", syncClock);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", syncClock);
+      document.removeEventListener("visibilitychange", syncClock);
+    };
   }, []);
 
   useEffect(() => {
@@ -1528,6 +1540,7 @@ export default function ManagerDashboard() {
     hasData: Boolean(daily || handoffVisualEvidenceOverviewQuery.data),
     hasError: Boolean(dailyQuery.error || handoffVisualEvidenceOverviewQuery.error),
   });
+  const dashboardReadStatus = `${dashboardLiveState === "live" ? "Consulta al día" : dashboardLiveState === "stale" ? "Último dato conservado" : dashboardLiveState === "offline" ? "Sin conexión" : "Consultando"} · ${formatDateTime(lastSuccessfulDashboardQueryAt, timeZone)}`;
   const reconciliationSnapshot = buildManagerReconciliationSnapshot(daily);
   const flavorRows = useMemo(() => {
     if (!reconciliationSnapshot.gelato) return [];
@@ -1778,11 +1791,10 @@ export default function ManagerDashboard() {
                       value={selectedDate}
                       max={isHandoffReviewRoute ? undefined : maxBusinessDate}
                       onChange={event => {
-                        const nextDate = isHandoffReviewRoute
-                          ? event.target.value
-                          : event.target.value > maxBusinessDate ? maxBusinessDate : event.target.value;
-                        setHasExplicitDateSelection(true);
-                        setSelectedDate(nextDate);
+                        if (!event.target.value) return;
+                        const next = resolveDashboardDate(event.target.value, maxBusinessDate);
+                        setDaySelection(next);
+                        const nextDate = next.date;
                         setLocation(dashboardDateHref(location, nextDate, maxBusinessDate));
                       }}
                       className="h-12 w-full rounded-full border border-[#ddd4c7] bg-[#fcfaf6] pl-11 pr-4 text-sm text-[#24332f] shadow-sm outline-none transition focus:border-[#52665f] focus:ring-4 focus:ring-[#52665f]/10"
@@ -1805,8 +1817,7 @@ export default function ManagerDashboard() {
                   <button
                     type="button"
                     onClick={() => {
-                      setHasExplicitDateSelection(false);
-                      setSelectedDate(maxBusinessDate);
+                      setDaySelection(resolveDashboardDate(null, maxBusinessDate));
                       setLocation(dashboardDateHref(location, maxBusinessDate, maxBusinessDate));
                     }}
                     className="inline-flex w-max items-center rounded-full border border-[#52665f] bg-white/80 px-4 py-3 text-sm font-medium text-[#43554f] shadow-sm transition hover:bg-[#f4f8f3]"
@@ -1814,16 +1825,27 @@ export default function ManagerDashboard() {
                     Volver a Hoy
                   </button>
                 ) : null}
-                <div className="inline-flex w-max max-w-full shrink-0 flex-col rounded-[1.75rem] border border-[#ded5c8] bg-white/80 px-6 py-3 text-sm text-[#4f5b55] shadow-sm">
-                  <p className="text-[10px] uppercase tracking-[0.24em] text-[#8b9088]">Live Pacific time</p>
-                  <p className="mt-1 whitespace-nowrap font-medium text-[#24332f]">{currentPacificDateTimeLabel}</p>
-                  {isOverviewRoute && isAdmin ? <p className="mt-2 text-xs leading-5 text-[#65716b]">Consulta: {dashboardLiveState === "live" ? "recibiendo" : dashboardLiveState === "stale" ? "último dato conservado" : dashboardLiveState === "offline" ? "sin conexión" : "consultando"} · Última consulta exitosa: {formatDateTime(lastSuccessfulDashboardQueryAt, timeZone)}. Esto no confirma que el dispositivo esté conectado.</p> : null}
+                <div className="inline-flex w-full max-w-64 flex-col rounded-[1.75rem] border border-[#ded5c8] bg-white/80 px-4 py-2 text-sm text-[#4f5b55] shadow-sm">
+                  <p className="text-[10px] uppercase tracking-[0.24em] text-[#8b9088]">{timeZone}</p>
+                  <p className="truncate font-medium tabular-nums text-[#24332f]" title={currentPacificDateTimeLabel}>{currentPacificDateTimeLabel}</p>
+                  {isOverviewRoute && isAdmin ? <p className="h-5 truncate text-xs leading-5 tabular-nums text-[#65716b]" title={dashboardReadStatus}>{dashboardReadStatus}</p> : null}
                 </div>
               </div>
             </div>
-            {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><ShiftCupCountsPanel key={selectedDate} businessDate={selectedDate} /></div>}
-            {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><CompactCameraPanel key={selectedDate} businessDate={selectedDate} timeZone={timeZone} /><details className="mt-4 rounded-2xl border border-[#d8e2da] bg-white"><summary className="cursor-pointer px-5 py-3 text-sm font-medium text-[#52665f]">Ver detalle del detector y copas de vidrio</summary><div className="p-4"><LocalCupLedgerPanel businessDate={selectedDate} timeZone={timeZone} showVisibleReadings={false} /></div></details></div>}
-            {isOverviewRoute && isAdmin && <div className="px-5 pt-5 lg:px-10 lg:pt-8"><HandoffVisualEvidenceOverviewPanel presentation={handoffVisualEvidencePresentation} businessDate={selectedDate} timeZone={timeZone} lastSuccessfulQueryAt={handoffVisualEvidenceOverviewQuery.dataUpdatedAt > 0 ? handoffVisualEvidenceOverviewQuery.dataUpdatedAt : null} /></div>}
+            {isOverviewRoute && isAdmin && (
+              <div className="space-y-2 px-5 pt-4 lg:px-10" style={{ overflowAnchor: "none" }}>
+                <CompactCameraPanel key={selectedDate} businessDate={selectedDate} timeZone={timeZone} isCurrentDay={selectedDate === maxBusinessDate} />
+                <ShiftCupCountsPanel key={selectedDate} businessDate={selectedDate} />
+                <details className="rounded-xl border border-[#d8e2da] bg-white">
+                  <summary className="cursor-pointer px-3 py-2 text-sm text-[#52665f]">Ver detalle del detector y copas de vidrio</summary>
+                  <div className="p-3"><LocalCupLedgerPanel businessDate={selectedDate} timeZone={timeZone} showVisibleReadings={false} /></div>
+                </details>
+                <details className="rounded-xl border border-[#d8e2da] bg-white">
+                  <summary className="cursor-pointer px-3 py-2 text-sm text-[#52665f]">Ver fotos de entregas</summary>
+                  <HandoffVisualEvidenceOverviewPanel presentation={handoffVisualEvidencePresentation} businessDate={selectedDate} timeZone={timeZone} lastSuccessfulQueryAt={handoffVisualEvidenceOverviewQuery.dataUpdatedAt > 0 ? handoffVisualEvidenceOverviewQuery.dataUpdatedAt : null} />
+                </details>
+              </div>
+            )}
             <div className="p-8 lg:p-10">
               <div className="rounded-[1.75rem] border border-[#e5ddd0] bg-[#f9f4ec] p-6">
                 <p className="text-[11px] uppercase tracking-[0.18em] text-[#8b9088] md:text-xs md:tracking-[0.24em]">

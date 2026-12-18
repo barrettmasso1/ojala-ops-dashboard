@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { getBusinessDate } from "@shared/businessDate";
 import {
   LIVE_CAMERA_QUERY_OPTIONS,
   LIVE_CAMERA_REFRESH_MS,
@@ -40,6 +41,18 @@ describe("live dashboard date and connectivity state", () => {
   it("advances across midnight only in today mode", () => {
     expect(advanceTodayMode({ selectedDate: "2026-10-24", today: "2026-10-25", explicit: false })).toBe("2026-10-25");
     expect(advanceTodayMode({ selectedDate: "2026-10-24", today: "2026-10-25", explicit: true })).toBe("2026-10-24");
+  });
+
+  it("rolls the open view over at midnight in Mazatlán, even from a link dated today", () => {
+    const timeZone = "America/Mazatlan";
+    const before = getBusinessDate(new Date("2026-12-19T06:59:59.999Z"), timeZone);
+    const after = getBusinessDate(new Date("2026-12-19T07:00:00.000Z"), timeZone);
+    expect([before, after]).toEqual(["2026-12-18", "2026-12-19"]);
+    const live = resolveDashboardDate("2026-12-18", before);
+    const history = resolveDashboardDate("2026-12-17", before);
+    expect(live.mode).toBe("today");
+    expect(advanceTodayMode({ selectedDate: live.date, today: after, explicit: live.explicit })).toBe(after);
+    expect(advanceTodayMode({ selectedDate: history.date, today: after, explicit: history.explicit })).toBe("2026-12-17");
   });
 
   it("rejects a stale response from another business date", () => {
