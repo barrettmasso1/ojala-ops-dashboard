@@ -555,7 +555,7 @@ describe("SSR compact camera states and layout contract", () => {
       expect(html.match(/data-testid="compact-recent-row"/g)).toHaveLength(5);
       expect(html).toContain('data-testid="compact-visible-status"');
       expect(html).toContain('data-testid="compact-pickup-status"');
-      expect(html).toContain("min-h-[320px]");
+      expect(html).toContain("mt-1 h-40");
       expect(html).not.toMatch(/spinner|animate-spin|role="progressbar"/);
       if (condition === "error") expect(html).toContain("Retrasado");
       if (condition === "loading") expect(html).toContain("Consultando");

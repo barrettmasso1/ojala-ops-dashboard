@@ -60,8 +60,10 @@ export function ShiftCupCountsPanel({
       : read.status === "error"
         ? confirmed
           ? "Consulta retrasada; se conserva el último conteo confirmado."
-          : `No se pudo consultar el conteo manual.${canCreateIfAbsent ? " Puedes registrar el primer conteo si la fecha aún está vacía." : ""}`
-        : "Consulta automática en segundo plano.";
+          : canCreateIfAbsent
+            ? "Puedes registrar el primer conteo si el día está vacío."
+            : "No se pudo consultar el conteo manual."
+        : "";
 
   function edit(size: ShiftCupSize, value: string) {
     setSavedDate(null);
@@ -109,43 +111,32 @@ export function ShiftCupCountsPanel({
   return (
     <section
       aria-label="Ventas por tamaño durante el turno"
-      className="rounded-2xl border border-[#d8e2da] bg-white p-5"
+      className="rounded-xl border border-[#d8e2da] bg-white px-3 py-2"
     >
-      <h2 className="font-serif text-2xl text-[#1f2b27]">
-        Ventas por tamaño durante el turno
-      </h2>
-      <p className="text-sm text-[#52665f]">
-        Conteo manual acumulado del {businessDate}. Guardarlo mantiene abierto
-        el turno.
-      </p>
-      <p className="mt-2 text-xs text-[#52665f]">
-        Consulta automática cada segundo. Los valores sin guardar se conservan y
-        no se envían automáticamente.
-      </p>
-      <p
-        data-testid="shift-cup-total"
-        className="mt-3 min-h-6 font-medium tabular-nums"
-      >
-        Total registrado:{" "}
-        {confirmed
-          ? `${totalShiftCupCounts(confirmed.record.counts)} vasos`
-          : "—"}
-      </p>
+      <div className="flex min-h-7 items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-[#1f2b27]">
+          Ventas manuales <span className="whitespace-nowrap text-xs font-normal text-[#52665f]">{businessDate}</span>
+        </h2>
+        <p data-testid="shift-cup-total" className="shrink-0 text-sm font-medium tabular-nums">
+          Total registrado: {confirmed ? `${totalShiftCupCounts(confirmed.record.counts)} vasos` : "—"}
+        </p>
+      </div>
       <p
         data-testid="shift-cup-read-status"
         role="status"
         aria-live="off"
-        className="min-h-10 text-sm leading-5"
+        className="line-clamp-2 h-8 text-xs leading-4 text-[#52665f] sm:h-4"
+        title={readStatus}
       >
         {readStatus}
       </p>
       <form
         data-testid="shift-cup-form"
         onSubmit={submit}
-        className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4"
+        className="mt-1 grid grid-cols-2 items-end gap-2 sm:grid-cols-[repeat(4,minmax(0,1fr))_auto]"
       >
         {shiftCupSizes.map(size => (
-          <label key={size} className="flex flex-col gap-1 text-sm">
+          <label key={size} className="flex min-w-0 flex-col gap-1 text-xs">
             {labels[size]}
             <input
               type="number"
@@ -156,14 +147,14 @@ export function ShiftCupCountsPanel({
               value={values[size]}
               onChange={event => edit(size, event.target.value)}
               disabled={!canEnterCounts || save.isPending}
-              className="rounded-lg border border-[#d8e2da] px-3 py-2"
+              className="h-8 min-w-0 rounded-lg border border-[#d8e2da] px-2 text-sm tabular-nums"
             />
           </label>
         ))}
         <button
           type="submit"
           disabled={!activeDraft || !canEnterCounts || save.isPending}
-          className="col-span-2 rounded-lg bg-[#324e43] px-4 py-2 text-white disabled:opacity-50"
+          className="col-span-2 h-8 rounded-lg bg-[#324e43] px-3 text-xs text-white disabled:opacity-50 sm:col-span-1"
         >
           {save.isPending ? "Guardando…" : "Guardar conteo manual"}
         </button>

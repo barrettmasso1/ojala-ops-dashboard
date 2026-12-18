@@ -1,4 +1,4 @@
-import React, { useId, useRef, useState } from "react";
+import React, { useId, useMemo, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { LIVE_CAMERA_QUERY_OPTIONS } from "@/lib/dashboardLiveState";
 import { LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
@@ -51,17 +51,17 @@ function SizeBreakdown({
   return (
     <dl
       aria-label={label}
-      className="mt-3 grid grid-cols-5 gap-2 text-xs tabular-nums"
+      className="mt-1.5 grid grid-cols-5 gap-1.5 border-t border-[#edf1ed] pt-1.5 text-xs tabular-nums"
     >
       {VISIBLE_CUP_SIZES.map(size => (
         <div key={size.key} className="min-w-0">
           <dt
-            className="line-clamp-2 h-8 leading-4 text-[#52665f]"
+            className="line-clamp-2 h-7 leading-[14px] text-[#52665f]"
             title={size.label}
           >
             {size.label}
           </dt>
-          <dd className="mt-1 h-5 font-medium text-[#24332f]">
+          <dd className="h-5 font-medium text-[#24332f]">
             {values?.[size.key] == null ? "—" : values[size.key]}
           </dd>
         </div>
@@ -94,30 +94,27 @@ function CameraCard({
   return (
     <article
       aria-label={title}
-      className="min-w-0 rounded-2xl border border-[#d8e2da] bg-white p-4"
+      className="min-w-0 rounded-xl border border-[#d8e2da] bg-white px-3 py-2"
     >
-      <h3 className="line-clamp-2 min-h-7 font-serif text-xl text-[#24332f]">
-        {title}
-      </h3>
-      <p
-        className="mt-1 line-clamp-1 h-4 text-xs text-[#52665f]"
-        title={origin}
-      >
-        {origin}
-      </p>
-      <p
-        data-testid={
-          label === "Total de la última escena"
-            ? "compact-visible-total"
-            : "compact-pickup-total"
-        }
-        aria-label={label}
-        className="mt-2 h-11 font-serif text-4xl tabular-nums text-[#24332f]"
-      >
-        {total == null ? "—" : total}
-      </p>
-      <p className="mt-1 line-clamp-2 h-10 text-xs leading-5 text-[#52665f]">
-        Última observación:{" "}
+      <div className="flex min-h-10 items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="truncate text-sm font-semibold text-[#24332f]" title={title}>{title}</h3>
+          <p className="truncate text-xs text-[#52665f]" title={note}>{origin}</p>
+        </div>
+        <p
+          data-testid={
+            label === "Total de la última escena"
+              ? "compact-visible-total"
+              : "compact-pickup-total"
+          }
+          aria-label={label}
+          className="shrink-0 font-serif text-3xl tabular-nums leading-none text-[#24332f]"
+        >
+          {total == null ? "—" : total}
+        </p>
+      </div>
+      <p className="h-5 truncate text-xs leading-5 text-[#52665f]">
+        Observado:{" "}
         <time dateTime={at ?? undefined}>
           {formatVisibleCupTimestamp(at, timeZone)}
         </time>
@@ -131,16 +128,10 @@ function CameraCard({
         }
         role="status"
         aria-live="off"
-        className="mt-2 line-clamp-1 h-5 text-xs leading-5 text-[#805e2f]"
+        className="h-5 truncate text-xs leading-5 text-[#805e2f]"
         title={status}
       >
         {status}
-      </p>
-      <p
-        className="mt-1 line-clamp-2 h-8 text-xs leading-4 text-[#66706a]"
-        title={note}
-      >
-        {note}
       </p>
     </article>
   );
@@ -160,9 +151,11 @@ function recentDetail(row: CompactCameraRow) {
 export function CompactCameraPanel({
   businessDate,
   timeZone,
+  isCurrentDay = true,
 }: {
   businessDate: string;
   timeZone: string;
+  isCurrentDay?: boolean;
 }) {
   // Reuse the auth cache without the useAuth hook's localStorage side effect.
   // Response storeId is checked before displaying even cached camera reports.
@@ -203,6 +196,13 @@ export function CompactCameraPanel({
   });
   const historyId = useId();
   const scroller = useRef<HTMLDivElement>(null);
+  const recentTime = useMemo(() => new Intl.DateTimeFormat("es-MX", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }), [timeZone]);
   const updateHistory = (change: Partial<HistoryState>) =>
     setSavedHistory(current => ({
       ...(current.scopeKey === scopeKey ? current : initialHistory(scopeKey)),
@@ -259,11 +259,11 @@ export function CompactCameraPanel({
   return (
     <section
       aria-label="Resumen compacto de cámara"
-      className="mt-5 text-[#24332f]"
+      className="text-[#24332f]"
     >
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="grid gap-2 md:grid-cols-2">
         <CameraCard
-          title="Copas visibles ahora"
+          title={isCurrentDay ? "Copas visibles ahora" : "Copas visibles en la última escena"}
           origin="Escena visible · Beelink"
           label="Total de la última escena"
           total={view.visibleTotal}
@@ -278,7 +278,7 @@ export function CompactCameraPanel({
           }
         />
         <CameraCard
-          title="Entregas provisionales de hoy"
+          title="Entregas provisionales"
           origin="Entregas provisionales · Beelink"
           label="Total de entregas provisionales de la fecha"
           total={view.pickupTotal}
@@ -293,9 +293,9 @@ export function CompactCameraPanel({
           }
         />
       </div>
-      <div className="mt-3 rounded-2xl border border-[#d8e2da] bg-white p-4">
-        <div className="flex min-h-9 flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">Cinco entradas más recientes</h3>
+      <div className="mt-2 rounded-xl border border-[#d8e2da] bg-white px-3 py-2">
+        <div className="flex min-h-9 items-center justify-between gap-2">
+          <h3 className="text-sm font-medium">Actividad reciente <span className="ml-1 whitespace-nowrap text-xs font-normal text-[#52665f]">{businessDate}</span></h3>
           <button
             data-testid="compact-history-toggle"
             type="button"
@@ -307,17 +307,9 @@ export function CompactCameraPanel({
             {history.open ? "Ocultar historial" : "Ver historial"}
           </button>
         </div>
-        <p className="mt-1 text-xs text-[#52665f]">
-          Fecha seleccionada: {businessDate} · {timeZone} · Consulta cada
-          segundo.
-        </p>
-        <p className="mt-1 text-xs text-[#66706a]">
-          Escenas y cruces son fuentes distintas: no se suman entre sí. Ausencia
-          no significa cero.
-        </p>
         <div
           aria-label="Entradas recientes de cámara"
-          className="mt-3 min-h-[320px]"
+          className="mt-1 h-40"
         >
           <ol className="tabular-nums">
             {Array.from({ length: 5 }, (_, index) => {
@@ -325,38 +317,20 @@ export function CompactCameraPanel({
               return (
                 <li
                   data-testid="compact-recent-row"
-                  key={row?.key ?? `empty:${index}`}
+                  key={index}
                   data-camera-key={row?.key}
-                  className="flex h-16 min-w-0 items-center gap-3 border-t border-[#d8e2da] py-2 text-xs"
+                  aria-hidden={row ? undefined : true}
+                  className="flex h-8 min-w-0 items-center gap-2 border-t border-[#edf1ed] text-xs"
                 >
-                  <div className="w-32 shrink-0">
-                    <p className="line-clamp-1 font-medium">
-                      {row ? sourceLabel(row) : "Sin entrada"}
-                    </p>
-                    <time
-                      className="mt-1 block line-clamp-1 text-[#52665f]"
-                      dateTime={row?.at}
-                      title={row?.at}
-                    >
-                      {row ? formatVisibleCupTimestamp(row.at, timeZone) : "—"}
-                    </time>
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p
-                      className="line-clamp-2 leading-4"
-                      title={row ? recentDetail(row) : undefined}
-                    >
-                      {row
-                        ? recentDetail(row)
-                        : "No hay observación confirmada en este espacio."}
-                    </p>
-                    <p
-                      className="mt-1 line-clamp-1 font-mono text-[10px] text-[#66706a]"
-                      title={row?.id}
-                    >
-                      {row?.id ?? "—"}
-                    </p>
-                  </div>
+                  {row && (
+                    <>
+                      <time className="w-20 shrink-0 truncate text-[#52665f]" dateTime={row.at} title={formatVisibleCupTimestamp(row.at, timeZone)}>
+                        {recentTime.format(new Date(row.at))}
+                      </time>
+                      <p className="w-28 shrink-0 truncate font-medium">{sourceLabel(row)}</p>
+                      <p className="min-w-0 flex-1 truncate" title={recentDetail(row)}>{recentDetail(row)}</p>
+                    </>
+                  )}
                 </li>
               );
             })}
@@ -366,7 +340,7 @@ export function CompactCameraPanel({
           data-testid="compact-recent-status"
           role="status"
           aria-live="off"
-          className="mt-1 line-clamp-1 h-5 text-xs leading-5 text-[#805e2f]"
+          className="h-5 truncate text-xs leading-5 text-[#805e2f]"
         >
           {visibleRead.error ||
           pickupRead.error ||
@@ -374,7 +348,7 @@ export function CompactCameraPanel({
           view.visibleRejected ||
           view.pickupsRejected
             ? "Retrasado · solo se muestran datos confirmados de esta tienda y fecha."
-            : "Últimas entradas recibidas, ordenadas por hora de escena o cruce."}
+            : recent.length === 0 ? "Sin actividad confirmada en esta fecha." : null}
         </p>
         {/* Keep the subtree and scroll element mounted while collapsed or fetching. */}
         <div

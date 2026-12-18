@@ -16,7 +16,7 @@ export type DashboardDateMode = "today" | "history";
 export function resolveDashboardDate(requestedDate: string | null | undefined, today: string) {
   const usableHistory = typeof requestedDate === "string"
     && BUSINESS_DATE.test(requestedDate)
-    && requestedDate <= today;
+    && requestedDate < today;
   return {
     date: usableHistory ? requestedDate : today,
     explicit: usableHistory,
@@ -30,7 +30,7 @@ export function dashboardDateHref(pathname: string, date: string, today: string)
 }
 
 export function advanceTodayMode(input: { selectedDate: string; today: string; explicit: boolean }) {
-  return input.explicit ? input.selectedDate : input.today;
+  return input.explicit && input.selectedDate < input.today ? input.selectedDate : input.today;
 }
 
 /** A response may update the view only when it is for the active business date. */
