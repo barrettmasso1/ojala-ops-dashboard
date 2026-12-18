@@ -12,8 +12,8 @@ export function CupDescriptionSummary({ items }: { items?: CupDescriptionView[] 
   </div>;
 }
 
-export function CupDescriptionsEditor({ eventId, businessDate, items, revision, malformed = false }: {
-  eventId: number; businessDate: string; items: CupDescriptionView[]; revision: string; malformed?: boolean;
+export function CupDescriptionsEditor({ eventId, businessDate, items, revision, malformed = false, canEstimate = false }: {
+  eventId: number; businessDate: string; items: CupDescriptionView[]; revision: string; malformed?: boolean; canEstimate?: boolean;
 }) {
   const asDraft = (values: CupDescriptionView[]): CupDescription[] => values.map(({slot, size, note}) => ({slot, size, note}));
   const [draft, setDraft] = useState(() => asDraft(items));
@@ -36,8 +36,27 @@ export function CupDescriptionsEditor({ eventId, businessDate, items, revision, 
       ]);
     }, onError: error => setNotice(error.message),
   });
+  const estimate = trpc.dashboard.classifyHandoffCupSizes.useMutation({
+    onSuccess: async result => {
+      if (result.status === "completed" && result.assessment) {
+        const known = result.assessment.items.filter(item => item.size !== "unknown").length;
+        setNotice(known ? `Tamaños estimados: ${known} de ${result.assessment.items.length}.` : "Revisión completada. La foto no permite estimar tamaños con confianza.");
+        await Promise.all([
+          utils.dashboard.handoffVisualEvents.invalidate({businessDate, status: "all", limit: 100}),
+          utils.dashboard.cameraSizeBreakdown.invalidate({businessDate}),
+        ]);
+      } else if (result.status === "running" || result.status === "concurrent_change") {
+        setNotice("Hay otra revisión en curso. Espera a que se actualice la foto.");
+      } else if (result.status === "manual_preserved") {
+        setNotice("Se conservó la descripción guardada.");
+      } else {
+        setNotice("La estimación no está disponible para esta foto.");
+      }
+    },
+    onError: () => setNotice("No se pudo estimar el tamaño de esta foto."),
+  });
   const edit = (next: CupDescription[]) => { setDraft(next); setDirty(true); setNotice(""); };
-  const disabled = save.isPending || malformed;
+  const disabled = save.isPending || estimate.isPending || malformed;
   return <section className="mt-4 rounded-2xl border border-[#d8e2da] bg-[#f4f8f3] p-4" aria-label={`Tamaños de vasos de la foto ${eventId}`}>
     <h3 className="font-medium text-[#24332f]">Descripción de cada vaso</h3>
     <p className="mt-1 text-xs leading-5 text-[#65716b]">De izquierda a derecha. La clasificación se procesa automáticamente. Las estimaciones no son capacidades medidas; sin evidencia suficiente se conserva “Sin clasificar”. Corregir aquí es opcional. Estas descripciones pertenecen a esta foto, no a entregas únicas.</p>
@@ -60,6 +79,10 @@ export function CupDescriptionsEditor({ eventId, businessDate, items, revision, 
     {malformed ? <p role="alert" className="mt-3 text-sm text-red-700">La descripción guardada requiere revisión técnica; no se sobrescribirá.</p> : null}
     {conflict ? <p role="alert" className="mt-3 text-sm text-red-700">Otra sesión modificó la descripción. Recarga los valores antes de guardar.</p> : null}
     <div className="mt-4 flex flex-wrap gap-2">
+      {canEstimate ? <button type="button" disabled={disabled || dirty} onClick={() => {
+        setNotice("");
+        estimate.mutate({id:eventId});
+      }} className="rounded-full border border-[#52665f] px-4 py-2 text-sm disabled:opacity-50">{estimate.isPending ? "Estimando…" : "Estimar tamaños"}</button> : null}
       <button type="button" disabled={disabled || draft.length >= CUP_DESCRIPTION_LIMIT} onClick={() => edit([...draft, {slot:draft.length+1, size:"unknown", note:""}])} className="rounded-full border border-[#52665f] px-4 py-2 text-sm">Añadir descripción</button>
       <button type="button" disabled={disabled || !dirty || conflict} onClick={() => save.mutate({id:eventId, expectedRevision:baseRevision, items:draft})} className="rounded-full bg-[#52665f] px-4 py-2 text-sm text-white disabled:opacity-50">{save.isPending ? "Guardando…" : "Guardar tamaños"}</button>
       {dirty ? <button type="button" disabled={disabled} onClick={() => {setDraft(asDraft(items));setBaseRevision(revision);setDirty(false);setNotice("");}} className="rounded-full border px-4 py-2 text-sm">Recargar valores</button> : null}

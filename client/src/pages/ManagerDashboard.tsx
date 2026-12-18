@@ -3645,7 +3645,10 @@ export default function ManagerDashboard() {
                                 items={event.cupDescriptions} revision={event.cupDescriptionRevision} malformed={event.cupDescriptionsMalformed} />
                             </details>
                           ) : <CupDescriptionsEditor eventId={event.id} businessDate={event.businessDate}
-                            items={event.cupDescriptions} revision={event.cupDescriptionRevision} malformed={event.cupDescriptionsMalformed} />}
+                            items={event.cupDescriptions} revision={event.cupDescriptionRevision} malformed={event.cupDescriptionsMalformed}
+                            canEstimate={event.inboxProcessing?.status === "validated" && event.aiSuggestedStatus === "approved_by_ai"
+                              && (event.analysisStatus === "pending_review" || event.analysisStatus === "approved_by_manager")
+                              && !event.cupDescriptionsUpdatedAt && event.autoCupSizeAssessment?.status !== "completed"} />}
                           {humanReview ? (
                             <section className="mt-3 rounded-2xl border border-[#d8e2da] bg-[#f4f8f3] px-4 py-3 text-sm leading-6 text-[#43554f]" aria-label={`Human review guidance for record ${event.id}`}>
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium uppercase tracking-[0.12em] text-[#52665f]">
