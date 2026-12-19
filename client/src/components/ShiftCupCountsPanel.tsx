@@ -27,15 +27,23 @@ export function ShiftCupCountsPanel({
   businessDate: string;
 }) {
   const utils = trpc.useUtils();
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [savedDate, setSavedDate] = useState<string | null>(null);
+  const [formFocused, setFormFocused] = useState(false);
+  const activeDraft = draft?.businessDate === businessDate ? draft : null;
+  const pauseRefresh = formFocused || activeDraft !== null;
   const query = trpc.dashboard.shiftCupCounts.useQuery(
     { businessDate },
-    LIVE_CAMERA_QUERY_OPTIONS
+    {
+      ...LIVE_CAMERA_QUERY_OPTIONS,
+      refetchInterval: pauseRefresh ? false : 20_000,
+      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: !pauseRefresh,
+      refetchOnReconnect: !pauseRefresh,
+    }
   );
   const read = useSettledQueryView(businessDate, query);
   const save = trpc.dashboard.saveShiftCupCounts.useMutation();
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [savedDate, setSavedDate] = useState<string | null>(null);
-  const activeDraft = draft?.businessDate === businessDate ? draft : null;
   const confirmed = read.data;
   const canCreateIfAbsent =
     read.status === "error" &&
@@ -64,6 +72,10 @@ export function ShiftCupCountsPanel({
             ? "Puedes registrar el primer conteo si el día está vacío."
             : "No se pudo consultar el conteo manual."
         : "";
+
+  const saveFeedback = save.isError ? save.error.message
+    : savedDate === businessDate ? "Conteo guardado y verificado." : "";
+  const hasConflict = save.isError && save.error.data?.code === "CONFLICT";
 
   function edit(size: ShiftCupSize, value: string) {
     setSavedDate(null);
@@ -110,8 +122,9 @@ export function ShiftCupCountsPanel({
 
   return (
     <section
+      id="ventas-manuales"
       aria-label="Ventas por tamaño durante el turno"
-      className="rounded-xl border border-[#d8e2da] bg-white px-3 py-2"
+      className="scroll-mt-20 rounded-xl border border-[#d8e2da] bg-white px-3 py-2"
     >
       <div className="flex min-h-7 items-center justify-between gap-2">
         <h2 className="text-sm font-semibold text-[#1f2b27]">
@@ -133,6 +146,10 @@ export function ShiftCupCountsPanel({
       <form
         data-testid="shift-cup-form"
         onSubmit={submit}
+        onFocus={() => setFormFocused(true)}
+        onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setFormFocused(false);
+        }}
         className="mt-1 grid grid-cols-2 items-end gap-2 sm:grid-cols-[repeat(4,minmax(0,1fr))_auto]"
       >
         {shiftCupSizes.map(size => (
@@ -158,30 +175,29 @@ export function ShiftCupCountsPanel({
         >
           {save.isPending ? "Guardando…" : "Guardar conteo manual"}
         </button>
-        {save.isError && (
-          <div role="alert" className="col-span-full text-sm">
-            {save.error.message}
-            {save.error.data?.code === "CONFLICT" && (
-              <button
-                type="button"
-                className="ml-2 underline"
-                onClick={() => {
-                  setDraft(null);
-                  save.reset();
-                  void query.refetch();
-                }}
-              >
-                Cargar conteo guardado
-              </button>
-            )}
-          </div>
-        )}
-        {savedDate === businessDate && (
-          <p role="status" className="col-span-full text-sm">
-            Conteo guardado y verificado.
-          </p>
-        )}
       </form>
+      <div data-testid="shift-cup-feedback" className="flex h-6 items-center gap-2 text-xs">
+        <p
+          role={save.isError ? "alert" : "status"}
+          className="min-w-0 truncate"
+          title={saveFeedback}
+        >
+          {saveFeedback}
+        </p>
+        {hasConflict && (
+          <button
+            type="button"
+            className="shrink-0 underline"
+            onClick={() => {
+              setDraft(null);
+              save.reset();
+              void query.refetch();
+            }}
+          >
+            Cargar conteo guardado
+          </button>
+        )}
+      </div>
     </section>
   );
 }
