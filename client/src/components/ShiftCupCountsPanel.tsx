@@ -1,3 +1,4 @@
+import { CupMetricCard } from "@/components/CupMetricCard";
 import React, { useState, type FormEvent } from "react";
 import { trpc } from "@/lib/trpc";
 import {
@@ -23,8 +24,10 @@ type Draft = {
 
 export function ShiftCupCountsPanel({
   businessDate,
+  closingCounts = null,
 }: {
   businessDate: string;
+  closingCounts?: ShiftCupCounts | null;
 }) {
   const utils = trpc.useUtils();
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -120,84 +123,91 @@ export function ShiftCupCountsPanel({
     }
   }
 
+  const counts = closingCounts ?? confirmed?.record.counts ?? null;
+  const source = closingCounts
+    ? "Cierre registrado"
+    : confirmed
+      ? read.status === "error" ? "Último conteo del turno confirmado" : "Conteo registrado durante el turno"
+      : read.status === "initial"
+        ? "Consultando ventas…"
+        : read.status === "error" ? "Ventas no verificadas" : "Sin ventas registradas";
+
   return (
-    <section
+    <CupMetricCard
       id="ventas-manuales"
-      aria-label="Ventas por tamaño durante el turno"
-      className="scroll-mt-20 rounded-xl border border-[#d8e2da] bg-white px-3 py-2"
+      title="Copas vendidas"
+      total={counts ? totalShiftCupCounts(counts) : null}
+      totalId="shift-cup-total"
+      counts={counts}
+      detail={source}
     >
-      <div className="flex min-h-7 items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-[#1f2b27]">
-          Ventas manuales <span className="whitespace-nowrap text-xs font-normal text-[#52665f]">{businessDate}</span>
-        </h2>
-        <p data-testid="shift-cup-total" className="shrink-0 text-sm font-medium tabular-nums">
-          Total registrado: {confirmed ? `${totalShiftCupCounts(confirmed.record.counts)} vasos` : "—"}
-        </p>
-      </div>
-      <p
-        data-testid="shift-cup-read-status"
-        role="status"
-        aria-live="off"
-        className="line-clamp-2 h-8 text-xs leading-4 text-[#52665f] sm:h-4"
-        title={readStatus}
-      >
-        {readStatus}
-      </p>
-      <form
-        data-testid="shift-cup-form"
-        onSubmit={submit}
-        onFocus={() => setFormFocused(true)}
-        onBlur={event => {
-          if (!event.currentTarget.contains(event.relatedTarget)) setFormFocused(false);
-        }}
-        className="mt-1 grid grid-cols-2 items-end gap-2 sm:grid-cols-[repeat(4,minmax(0,1fr))_auto]"
-      >
-        {shiftCupSizes.map(size => (
-          <label key={size} className="flex min-w-0 flex-col gap-1 text-xs">
-            {labels[size]}
-            <input
-              type="number"
-              min={0}
-              max={10000}
-              step={1}
-              required
-              value={values[size]}
-              onChange={event => edit(size, event.target.value)}
-              disabled={!canEnterCounts || save.isPending}
-              className="h-8 min-w-0 rounded-lg border border-[#d8e2da] px-2 text-sm tabular-nums"
-            />
-          </label>
-        ))}
-        <button
-          type="submit"
-          disabled={!activeDraft || !canEnterCounts || save.isPending}
-          className="col-span-2 h-8 rounded-lg bg-[#324e43] px-3 text-xs text-white disabled:opacity-50 sm:col-span-1"
-        >
-          {save.isPending ? "Guardando…" : "Guardar conteo manual"}
-        </button>
-      </form>
-      <div data-testid="shift-cup-feedback" className="flex h-6 items-center gap-2 text-xs">
+      <details className="mt-1 border-t border-[#edf1ed] pt-1">
+        <summary className="cursor-pointer py-1 text-xs font-medium text-[#43554f]">Editar conteo del turno</summary>
         <p
-          role={save.isError ? "alert" : "status"}
-          className="min-w-0 truncate"
-          title={saveFeedback}
+          data-testid="shift-cup-read-status"
+          role="status"
+          aria-live="off"
+          className="line-clamp-2 h-8 text-xs leading-4 text-[#52665f] sm:h-4"
+          title={readStatus}
         >
-          {saveFeedback}
+          {readStatus}
         </p>
-        {hasConflict && (
+        <form
+          data-testid="shift-cup-form"
+          onSubmit={submit}
+          onFocus={() => setFormFocused(true)}
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setFormFocused(false);
+          }}
+          className="mt-1 grid grid-cols-2 items-end gap-2 sm:grid-cols-[repeat(4,minmax(0,1fr))_auto]"
+        >
+          {shiftCupSizes.map(size => (
+            <label key={size} className="flex min-w-0 flex-col gap-1 text-xs">
+              {labels[size]}
+              <input
+                type="number"
+                min={0}
+                max={10000}
+                step={1}
+                required
+                value={values[size]}
+                onChange={event => edit(size, event.target.value)}
+                disabled={!canEnterCounts || save.isPending}
+                className="h-8 min-w-0 rounded-lg border border-[#d8e2da] px-2 text-sm tabular-nums"
+              />
+            </label>
+          ))}
           <button
-            type="button"
-            className="shrink-0 underline"
-            onClick={() => {
-              setDraft(null);
-              save.reset();
-              void query.refetch();
-            }}
+            type="submit"
+            disabled={!activeDraft || !canEnterCounts || save.isPending}
+            className="col-span-2 h-8 rounded-lg bg-[#324e43] px-3 text-xs text-white disabled:opacity-50 sm:col-span-1"
           >
-            Cargar conteo guardado
+            {save.isPending ? "Guardando…" : "Guardar conteo manual"}
           </button>
-        )}
-      </div>
-    </section>
+        </form>
+        <div data-testid="shift-cup-feedback" className="flex h-6 items-center gap-2 text-xs">
+          <p
+            role={save.isError ? "alert" : "status"}
+            className="min-w-0 truncate"
+            title={saveFeedback}
+          >
+            {saveFeedback}
+          </p>
+          {hasConflict && (
+            <button
+              type="button"
+              className="shrink-0 underline"
+              onClick={() => {
+                setDraft(null);
+                save.reset();
+                void query.refetch();
+              }}
+            >
+              Cargar conteo guardado
+            </button>
+          )}
+        </div>
+      </details>
+    </CupMetricCard>
   );
 }

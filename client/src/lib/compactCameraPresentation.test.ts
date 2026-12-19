@@ -1,7 +1,5 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { readFileSync } from "node:fs";
-import ts from "typescript";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LIVE_CAMERA_QUERY_OPTIONS } from "./dashboardLiveState";
 import { selectConfirmedCameraData } from "./cameraQueryData";
@@ -116,10 +114,8 @@ function render(active = scope) {
     })
   );
 }
-function total(html: string, name: "visible" | "pickup") {
-  return html.match(
-    new RegExp(`data-testid="compact-${name}-total"[^>]*>([^<]*)</p>`)
-  )?.[1];
+function total(html: string) {
+  return html.match(/data-testid="compact-visible-total"[^>]*>([^<]*)<\/p>/)?.[1];
 }
 function rows(count = 35): CompactCameraRow[] {
   return Array.from({ length: count }, (_, index) => ({
@@ -487,270 +483,65 @@ describe("anchored available history", () => {
   });
 });
 
-describe("SSR compact camera states and layout contract", () => {
-  it("renders separate totals, original evidence, newest-first five slots and a mounted collapsed history", () => {
+
+describe("visible cups on the overview", () => {
+  it("shows the visible count and all sizes without requesting delivery observations", () => {
+    state.visible.data = visible([scene("all", 5, ["chico", "mediano", "pint", "litro", "unknown"])]);
     const html = render();
-    expect(total(html, "visible")).toBe("3");
-    expect(total(html, "pickup")).toBe("2");
-    expect(html).toContain("Copas visibles ahora");
-    expect(html).toContain("Entregas provisionales · Beelink");
-    expect(html.match(/data-testid="compact-recent-row"/g)).toHaveLength(5);
-    expect(html.indexOf('data-camera-key="pickup:pickup-2"')).toBeLessThan(
-      html.indexOf('data-camera-key="visible:scene-1"')
-    );
-    expect(html).toContain('aria-expanded="false"');
-    expect(html).toMatch(/hidden=""/);
-    expect(html).toContain('data-testid="compact-history-scroll"');
-    expect(html).toContain("height:360px");
-    expect(html).toContain("provisional_local_pickups");
-    expect(html).toContain("visible_snapshot_only");
-    expect(html).toContain("No disponible en esta fuente");
-    expect(html).toContain("original-line-sha");
-    expect(html).toContain("2026-12-17T02:00:03.000Z");
-  });
-  it("uses the shared one-second polling policy, original query scope and session tenant guard", () => {
-    render();
-    const expected = {
+    expect(total(html)).toBe("5");
+    expect(html).toContain("Copas a la vista");
+    for (const name of ["Chico", "Mediano", "Pint", "Litro", "Sin clasificar"]) {
+      expect(html).toMatch(new RegExp(`>${name}</dt><dd[^>]*>1</dd>`));
+    }
+    expect(html).not.toContain("provisionales");
+    expect(html).not.toContain("Actividad reciente");
+    expect(state.pickupHook).not.toHaveBeenCalled();
+    expect(state.visibleHook).toHaveBeenCalledWith({
       businessDate: scope.businessDate,
       deviceId: LOCAL_CAMERA_DEVICE_ID,
-    };
-    expect(state.visibleHook).toHaveBeenCalledWith(expected, {
-      ...LIVE_CAMERA_QUERY_OPTIONS,
-      enabled: true,
-      select: selectConfirmedCameraData,
-    });
-    expect(state.pickupHook).toHaveBeenCalledWith(expected, {
-      ...LIVE_CAMERA_QUERY_OPTIONS,
-      enabled: true,
-      select: selectConfirmedCameraData,
-    });
+    }, { ...LIVE_CAMERA_QUERY_OPTIONS, enabled: true, select: selectConfirmedCameraData });
     expect(LIVE_CAMERA_QUERY_OPTIONS.refetchInterval).toBe(1000);
   });
-  it("keeps last data and its observation time during errors without showing private diagnostics", () => {
-    state.visible.error = new Error(
-      "SECRET_TOKEN https://private.example/signed?token=PRIVATE"
-    );
-    state.pickups.error = new Error("PRIVATE_DOCUMENT");
-    const html = render();
-    expect(total(html, "visible")).toBe("3");
-    expect(total(html, "pickup")).toBe("2");
-    expect(html).toContain("Retrasado");
-    expect(html).toContain(scene().observedAt);
-    expect(html).not.toContain("SECRET_TOKEN");
-    expect(html).not.toContain("private.example");
-    expect(html).not.toContain("PRIVATE_DOCUMENT");
-  });
-  it.each(["loading", "absent", "error"])(
-    "keeps cards, status slots and five rows mounted for %s without fabricated zeros",
-    condition => {
-      state.visible = {
-        data: condition === "loading" ? undefined : null,
-        isLoading: condition === "loading",
-        error: condition === "error" ? new Error("private") : null,
-      };
-      state.pickups = { ...state.visible } as Query<CompactPickupReport>;
-      const html = render();
-      expect(total(html, "visible")).toBe("—");
-      expect(total(html, "pickup")).toBe("—");
-      expect(html.match(/data-testid="compact-recent-row"/g)).toHaveLength(5);
-      expect(html).toContain('data-testid="compact-visible-status"');
-      expect(html).toContain('data-testid="compact-pickup-status"');
-      expect(html).toContain("mt-1 h-40");
-      expect(html).not.toMatch(/spinner|animate-spin|role="progressbar"/);
-      if (condition === "error") expect(html).toContain("Retrasado");
-      if (condition === "loading") expect(html).toContain("Consultando");
-      if (condition === "absent")
-        expect(html).toContain("Sin observación recibida");
-    }
-  );
-  it("preserves an explicit scene zero and daily zero through fetching or errors", () => {
-    state.visible = {
-      data: visible([scene("zero", 0, [])]),
-      isFetching: true,
-      error: new Error("private"),
-    };
-    state.pickups = { data: pickups([]), isFetching: true };
-    const html = render();
-    expect(total(html, "visible")).toBe("0");
-    expect(total(html, "pickup")).toBe("0");
-    expect(html).toContain("Cero explícito");
-    expect(html).toContain("Retrasado");
-  });
-  it("never renders cached data of another date, device or session store", () => {
-    for (const patch of [
-      { businessDate: "2026-12-15" },
-      { deviceId: "wrong" },
-      { storeId: 2 },
-    ]) {
-      state.visible.data = {
-        ...visible([scene("PRIVATE_OTHER_SCENE", 77)]),
-        ...patch,
-      };
-      state.pickups.data = {
-        ...pickups([
-          {
-            id: "PRIVATE_OTHER_CROSSING",
-            size: "litro",
-            at: "2026-12-16T19:01:00-07:00",
-          },
-        ]),
-        ...patch,
-      };
-      const html = render();
-      expect(total(html, "visible")).toBe("—");
-      expect(total(html, "pickup")).toBe("—");
-      expect(html).not.toContain("PRIVATE_OTHER_SCENE");
-      expect(html).not.toContain("PRIVATE_OTHER_CROSSING");
-    }
-  });
-  it("disables camera requests and rejects all cached camera data without a session store", () => {
-    state.session.data = null;
-    const html = render();
-    expect(total(html, "visible")).toBe("—");
-    expect(state.visibleHook.mock.calls[0][1].enabled).toBe(false);
-    expect(state.pickupHook.mock.calls[0][1].enabled).toBe(false);
-    expect(html).not.toContain('data-camera-key="visible:scene-1"');
-  });
-  it("keeps known tenant cache on transient auth read errors and marks it delayed", () => {
-    state.session.error = new Error("private-auth-failure");
-    const html = render();
-    expect(total(html, "visible")).toBe("3");
-    expect(html).toContain("Retrasado");
-  });
-  it("does not serialize raw source lines, signed URLs or extra private report fields", () => {
-    state.visible.data = visible([
-      { ...scene(), sourceLine: "SECRET_SOURCE_LINE" } as CompactVisibleReading,
-    ]);
-    Object.assign(state.visible.data!, {
-      apiKey: "SECRET_KEY",
-      url: "https://private.example/signed",
-    });
-    const html = render();
-    expect(html).not.toContain("SECRET_SOURCE_LINE");
-    expect(html).not.toContain("SECRET_KEY");
-    expect(html).not.toContain("private.example");
-    expect(html).toContain("unknown");
-  });
-  it("reserves stable slots through fetching without adding spinners or full-history live announcements", () => {
+
+  it("leaves layout identical during an unchanged refresh", () => {
     const before = render();
     state.visible.isFetching = true;
-    state.pickups.isFetching = true;
-    const after = render();
-    for (const html of [before, after]) {
-      expect(html.match(/data-testid="compact-recent-row"/g)).toHaveLength(5);
-      expect(html).toContain("tabular-nums");
-      expect(html).toContain("line-clamp-2");
-      expect(html).toContain("h-5");
-      expect(html).not.toContain('aria-live="polite"');
-      expect(html).not.toMatch(/spinner|animate-spin/);
-    }
-    expect(total(after, "visible")).toBe(total(before, "visible"));
-    expect(after).toBe(before);
-    expect(after).not.toContain("Actualizando");
+    expect(render()).toBe(before);
+    expect(before).not.toMatch(/spinner|animate-spin/);
   });
-});
 
-describe("persistent AST polling and mounted-history contract", () => {
-  it("uses the shared policy, source-prefixed keys and no conditional fetching/history remount", () => {
-    const source = readFileSync(
-      new URL("../components/CompactCameraPanel.tsx", import.meta.url),
-      "utf8"
-    );
-    const ast = ts.createSourceFile(
-      "CompactCameraPanel.tsx",
-      source,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TSX
-    );
-    const cameraCalls: ts.CallExpression[] = [],
-      keys: string[] = [];
-    let hasSharedPolicy = false,
-      hasMountedHiddenHistory = false;
-    const remountConditions: string[] = [];
-    function visit(node: ts.Node) {
-      if (
-        ts.isSpreadAssignment(node) &&
-        node.expression.getText(ast) === "LIVE_CAMERA_QUERY_OPTIONS"
-      )
-        hasSharedPolicy = true;
-      if (
-        ts.isCallExpression(node) &&
-        /trpc\.dashboard\.(visibleCupReadings|beelinkPickups)\.useQuery/.test(
-          node.expression.getText(ast)
-        )
-      )
-        cameraCalls.push(node);
-      if (ts.isJsxAttribute(node) && node.name.getText(ast) === "key")
-        keys.push(node.initializer?.getText(ast) ?? "");
-      if (
-        ts.isJsxAttribute(node) &&
-        node.name.getText(ast) === "hidden" &&
-        node.initializer?.getText(ast) === "{!history.open}"
-      )
-        hasMountedHiddenHistory = true;
-      if (
-        ts.isConditionalExpression(node) &&
-        /isFetching|isLoading|history\.open/.test(node.condition.getText(ast))
-      ) {
-        const branches = [node.whenTrue, node.whenFalse];
-        if (
-          branches.some(
-            branch =>
-              ts.isJsxElement(branch) ||
-              ts.isJsxSelfClosingElement(branch) ||
-              ts.isJsxFragment(branch)
-          )
-        )
-          remountConditions.push(node.getText(ast));
-      }
-      ts.forEachChild(node, visit);
-    }
-    visit(ast);
-    expect(cameraCalls).toHaveLength(2);
-    for (const call of cameraCalls) {
-      expect(call.arguments[0].getText(ast)).toBe("input");
-      const options = call.arguments[1];
-      expect(ts.isObjectLiteralExpression(options)).toBe(true);
-      expect(options.getText(ast)).toMatch(/\.\.\.options/);
-      expect(options.getText(ast)).toMatch(/select:\s*selectConfirmedCameraData/);
-    }
-    expect(hasSharedPolicy).toBe(true);
-    expect(hasMountedHiddenHistory).toBe(true);
-    expect(keys).toContain("{row.key}");
-    expect(
-      keys.every(key => !/Fetching|Loading|UpdatedAt|Date\.now/.test(key))
-    ).toBe(true);
-    expect(remountConditions).toEqual([]);
-    expect(source).not.toMatch(/\{\s*history\.open\s*&&/);
-    expect(source).not.toContain("mutate");
-    expect(source).not.toContain("setInterval");
-    expect(source).toContain('data-testid="compact-history-scroll"');
+  it("keeps a confirmed scene during a transient failure without showing error details", () => {
+    state.visible.error = new Error("PRIVATE_DIAGNOSTIC");
+    const html = render();
+    expect(total(html)).toBe("3");
+    expect(html).toContain("Último dato confirmado");
+    expect(html).toContain(scene().observedAt);
+    expect(html).not.toContain("PRIVATE_DIAGNOSTIC");
   });
-  it("status transitions never equate a failed or absent reading with zero", () => {
-    expect(
-      compactCameraStatus({
-        hasData: true,
-        hasError: true,
-        isLoading: false,
-        isFetching: false,
-      })
-    ).toContain("último dato conservado");
-    expect(
-      compactCameraStatus({
-        hasData: false,
-        hasError: true,
-        isLoading: false,
-        isFetching: false,
-      })
-    ).toContain("no verificada");
-    expect(
-      compactCameraStatus({
-        hasData: false,
-        hasError: false,
-        isLoading: false,
-        isFetching: false,
-      })
-    ).toBe("Sin observación recibida");
+
+  it("shows empty counts for absence or failure and preserves a confirmed zero", () => {
+    state.visible.data = null;
+    expect(total(render())).toBe("—");
+    state.visible.error = new Error("PRIVATE_DIAGNOSTIC");
+    expect(total(render())).toBe("—");
+    state.visible.data = visible([scene("zero", 0, [])]);
+    expect(total(render())).toBe("0");
+  });
+
+  it("rejects a report or latest scene outside the selected scope", () => {
+    for (const patch of [
+      { businessDate: "2026-12-15" },
+      { deviceId: "other" },
+      { storeId: 2 },
+      { authority: "other" },
+      { latest: scene("wrong-day", 77, [], "2026-12-15T15:00:00-07:00") },
+    ]) {
+      state.visible.data = { ...visible(), ...patch };
+      expect(total(render())).toBe("—");
+    }
+    state.session.data = null;
+    state.visible.data = visible();
+    expect(total(render())).toBe("—");
+    expect(state.visibleHook.mock.calls.at(-1)?.[1].enabled).toBe(false);
   });
 });

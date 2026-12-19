@@ -36,8 +36,7 @@ const cupConsumers = [
   ["ManagerDashboard", "submissionHistory"],
   ["ManagerDashboard", "handoffVisualEvents"],
   ["ManagerDashboard", "handoffVisualEvidenceOverview"],
-  ["ManagerDashboard", "directionalHandoffs"],
-  ["ManagerDashboard", "counterPickups"],
+  ["CompactCameraPanel", "visibleCupReadings"],
 ] as const;
 
 function consumerOptions(component: string, endpoint: string) {
