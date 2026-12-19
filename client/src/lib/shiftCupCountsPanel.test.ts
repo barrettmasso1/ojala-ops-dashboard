@@ -43,10 +43,11 @@ vi.mock("@/lib/trpc", () => ({
 }));
 import { ShiftCupCountsPanel } from "../components/ShiftCupCountsPanel";
 const day = "2026-12-17";
-const render = () =>
+const render = (closingCounts?: { chico: number; mediano: number; pint: number; litro: number }) =>
   renderToStaticMarkup(
-    React.createElement(ShiftCupCountsPanel, { businessDate: day })
+    React.createElement(ShiftCupCountsPanel, { businessDate: day, closingCounts })
   );
+const displayedTotal = (html: string) => html.match(/data-testid="shift-cup-total"[^>]*>([^<]*)<\/p>/)?.[1];
 const form = (html: string) =>
   html.match(/<form[^>]*>[\s\S]*<\/form>/)?.[0] ?? "";
 const error = (code: string) => ({
@@ -75,7 +76,7 @@ describe("mounted manual shift form", () => {
     expect(form(html).match(/type="number"/g)).toHaveLength(4);
     expect(form(html).match(/disabled=""/g)).toHaveLength(5);
     expect(html).toContain("Consultando conteo manual");
-    expect(html).toContain("Total registrado: —");
+    expect(displayedTotal(html)).toBe("—");
     expect(state.mutateAsync).not.toHaveBeenCalled();
   });
   it("keeps all fields available after the existing no-data internal-error creation path", () => {
@@ -118,7 +119,7 @@ describe("mounted manual shift form", () => {
       isFetching: false,
     };
     const html = render();
-    expect(html).toContain("Total registrado: —");
+    expect(displayedTotal(html)).toBe("—");
     expect(form(html).match(/type="number"/g)).toHaveLength(4);
     expect(state.setData).not.toHaveBeenCalled();
   });
@@ -150,11 +151,34 @@ describe("mounted manual shift form", () => {
       isFetching: false,
     };
     const html = render();
-    expect(html).toContain("Total registrado: 0 vasos");
+    expect(displayedTotal(html)).toBe("0");
     expect(html).toContain("Consulta retrasada");
     expect(form(html).match(/value="0"/g)).toHaveLength(4);
     expect(state.mutateAsync).not.toHaveBeenCalled();
   });
+  it("shows saved shift counts in the sales card with a size breakdown", () => {
+    state.query = { ...state.query, isSuccess: true, data: {
+      revision: "SYNTHETIC_revision",
+      record: { counts: { chico: 1, mediano: 2, pint: 3, litro: 4 } },
+    }};
+    const html = render();
+    expect(displayedTotal(html)).toBe("10");
+    expect(html).toContain("Copas vendidas");
+    expect(html).toContain("Conteo registrado durante el turno");
+    expect(html).toMatch(/>Litro<\/dt><dd[^>]*>4<\/dd>/);
+  });
+
+  it("uses a recorded closing total without adding the shift counts", () => {
+    state.query = { ...state.query, isSuccess: true, data: {
+      revision: "SYNTHETIC_revision",
+      record: { counts: { chico: 1, mediano: 2, pint: 3, litro: 4 } },
+    }};
+    const html = render({ chico: 4, mediano: 3, pint: 2, litro: 0 });
+    expect(displayedTotal(html)).toBe("9");
+    expect(html).toContain("Cierre registrado");
+    expect(html).toMatch(/>Litro<\/dt><dd[^>]*>0<\/dd>/);
+  });
+
   it("form JSX is unconditional and original draft revision stays tied to the selected date", () => {
     const source = readFileSync(
       new URL("../components/ShiftCupCountsPanel.tsx", import.meta.url),

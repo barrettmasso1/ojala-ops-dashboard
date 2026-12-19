@@ -1,7 +1,7 @@
 import { CompactCameraPanel } from "@/components/CompactCameraPanel";
 import { ShiftCupCountsPanel } from "@/components/ShiftCupCountsPanel";
 import { NativeInboxProcessingStatus, type NativeInboxProcessing } from "@/components/NativeInboxProcessingStatus";
-import { hasClosingRecord, LOCAL_CAMERA_DEVICE_ID } from "@/lib/localLedgerPresentation";
+import { hasClosingRecord } from "@/lib/localLedgerPresentation";
 import { LocalCupLedgerPanel } from "@/components/LocalCupLedgerPanel";
 import { ComparisonSourcesPanel } from "@/components/ComparisonSourcesPanel";
 import { CameraSizeBreakdown } from "@/components/CameraSizeBreakdown";
@@ -12,8 +12,6 @@ import DashboardLayout from "@/components/DashboardLayout";
 import DailyOperationsPanel from "@/components/DailyOperationsPanel";
 import ReviewedCountImport from "@/components/ReviewedCountImport";
 import { buildDailyOperations } from "@/lib/dailyOperations";
-import { buildDirectionalHandoffPanelModel } from "@/lib/directionalHandoffPresentation";
-import { buildCounterPickupPanelModel } from "@/lib/counterPickupPresentation";
 import { LIVE_CAMERA_QUERY_OPTIONS, LIVE_CAMERA_REFRESH_MS, advanceTodayMode, dashboardDateHref, latestSuccessfulQueryAt, liveQueryState, resolveDashboardDate, responseMatchesBusinessDate } from "@/lib/dashboardLiveState";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { getLoginUrl } from "@/const";
@@ -1016,60 +1014,9 @@ export default function ManagerDashboard() {
     { businessDate: selectedDate },
     {
       ...LIVE_CAMERA_QUERY_OPTIONS,
-      enabled: isAdmin && isOverviewRoute,
-      refetchInterval: isAdmin && isOverviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
+      enabled: isAdmin && isHandoffReviewRoute,
+      refetchInterval: isAdmin && isHandoffReviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
     }
-  );
-  const directionalHandoffsQuery = trpc.dashboard.directionalHandoffs.useQuery(
-    { businessDate: selectedDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
-    {
-      ...LIVE_CAMERA_QUERY_OPTIONS,
-      enabled: isAdmin && isOverviewRoute,
-      refetchInterval: isAdmin && isOverviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
-    }
-  );
-  const directionalQueryState = directionalHandoffsQuery.isLoading && !directionalHandoffsQuery.data
-    ? "loading"
-    : directionalHandoffsQuery.error && directionalHandoffsQuery.data
-      ? "stale"
-      : directionalHandoffsQuery.error
-        ? "offline"
-        : directionalHandoffsQuery.data
-          ? "live"
-          : "empty";
-  const directionalPanel = buildDirectionalHandoffPanelModel(
-    directionalHandoffsQuery.data,
-    selectedDate,
-    timeZone,
-    directionalQueryState,
-    directionalHandoffsQuery.dataUpdatedAt,
-  );
-  const counterPickupsQuery = trpc.dashboard.counterPickups.useQuery(
-    { businessDate: selectedDate, deviceId: LOCAL_CAMERA_DEVICE_ID },
-    {
-      ...LIVE_CAMERA_QUERY_OPTIONS,
-      enabled: isAdmin && isOverviewRoute,
-      refetchInterval: isAdmin && isOverviewRoute ? LIVE_CAMERA_REFRESH_MS : false,
-    }
-  );
-  const counterPickupRegistryUnavailable = counterPickupsQuery.data?.availability === "unavailable";
-  const counterPickupQueryState = counterPickupRegistryUnavailable
-    ? "unavailable"
-    : counterPickupsQuery.isLoading && !counterPickupsQuery.data
-    ? "loading"
-    : counterPickupsQuery.error && counterPickupsQuery.data
-      ? "stale"
-      : counterPickupsQuery.error
-        ? "offline"
-        : counterPickupsQuery.data
-          ? "live"
-          : "empty";
-  const counterPickupPanel = buildCounterPickupPanelModel(
-    counterPickupsQuery.data?.registry,
-    selectedDate,
-    timeZone,
-    counterPickupQueryState,
-    counterPickupsQuery.dataUpdatedAt,
   );
   const selectedDayStaffQuery = trpc.timeclock.todayStatus.useQuery(
     { businessDate: selectedDate },
@@ -1598,6 +1545,12 @@ export default function ManagerDashboard() {
   const closingRecorded = hasClosingRecord(daily?.businessDate, selectedDate, daily?.reportCount);
   const dataAvailability = daily?.dataAvailability;
   const salesReportRecorded = dataAvailability ? dataAvailability.salesReport === "complete" : closingRecorded;
+  const closedCupCounts = daily && salesReportRecorded ? {
+    chico: daily.cups["4oz"],
+    mediano: daily.cups["8oz"],
+    pint: daily.cups.Pint,
+    litro: daily.cups.Liter,
+  } : null;
   const gelatoReconciliationRecorded = dataAvailability ? dataAvailability.gelatoReconciliation === "complete" : Boolean(daily?.gelato?.hasClosingMeasurements);
   const samplesWasteRecorded = dataAvailability ? dataAvailability.samplesWaste === "complete" : closingRecorded;
   const hasVenmoSales = (daily?.sales.venmo ?? 0) > 0;
@@ -1833,9 +1786,13 @@ export default function ManagerDashboard() {
               </div>
             </div>
             {isOverviewRoute && isAdmin && (
-              <div className="space-y-2 px-5 pt-4 lg:px-10" style={{ overflowAnchor: "none" }}>
-                <CompactCameraPanel key={selectedDate} businessDate={selectedDate} timeZone={timeZone} isCurrentDay={selectedDate === maxBusinessDate} />
-                <ShiftCupCountsPanel key={selectedDate} businessDate={selectedDate} />
+              <section aria-label="Copas del día" className="grid items-start gap-2 px-5 pt-4 md:grid-cols-2 lg:px-10" style={{ overflowAnchor: "none" }}>
+                <CompactCameraPanel key={`camera-${selectedDate}`} businessDate={selectedDate} timeZone={timeZone} isCurrentDay={selectedDate === maxBusinessDate} />
+                <ShiftCupCountsPanel key={`sales-${selectedDate}`} businessDate={selectedDate} closingCounts={closedCupCounts} />
+              </section>
+            )}
+            {isHandoffReviewRoute && isAdmin && (
+              <div className="space-y-2 px-5 pt-4 lg:px-10">
                 <details className="rounded-xl border border-[#d8e2da] bg-white">
                   <summary className="cursor-pointer px-3 py-2 text-sm text-[#52665f]">Ver detalle del detector y copas de vidrio</summary>
                   <div className="p-3"><LocalCupLedgerPanel businessDate={selectedDate} timeZone={timeZone} showVisibleReadings={false} /></div>
@@ -1881,13 +1838,11 @@ export default function ManagerDashboard() {
 
         {isOverviewRoute ? (
           <>
-            {(dailyOperations || (isAdmin && isOverviewRoute && (counterPickupPanel || directionalPanel))) && <DailyOperationsPanel
-              view={dailyOperations ?? undefined}
+            {dailyOperations && <DailyOperationsPanel
+              view={dailyOperations}
               timeZone={timeZone}
               businessDate={selectedDate}
-              directional={isAdmin && isOverviewRoute ? directionalPanel : undefined}
-              counterPickups={isAdmin && isOverviewRoute ? counterPickupPanel : undefined}
-              closingUnavailable={isAdmin && isOverviewRoute && Boolean(dailyQuery.error)}
+              closingUnavailable={isAdmin && Boolean(dailyQuery.error)}
             />}
             {isAdmin && <details className="rounded-2xl border border-[#d8e2da] bg-white p-5" aria-label="Archivo independiente de etiquetas de fotografías">
               <summary className="cursor-pointer text-sm font-medium">Ver etiquetas de fotografías de la ruta anterior</summary>
