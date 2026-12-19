@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
     isError: boolean;
     isFetching: boolean;
   },
+  observeQueryOptions: vi.fn(),
   mutateAsync: vi.fn(),
   setData: vi.fn(),
   reset: vi.fn(),
@@ -24,7 +25,10 @@ vi.mock("@/lib/trpc", () => ({
     }),
     dashboard: {
       shiftCupCounts: {
-        useQuery: () => ({ ...state.query, refetch: state.refetch }),
+        useQuery: (_input: unknown, options: unknown) => {
+          state.observeQueryOptions(options);
+          return { ...state.query, refetch: state.refetch };
+        },
       },
       saveShiftCupCounts: {
         useMutation: () => ({
@@ -64,6 +68,10 @@ describe("mounted manual shift form", () => {
   it("renders all fields during the first load, disabled rather than unmounted", () => {
     const html = render();
     expect(html).toContain('data-testid="shift-cup-form"');
+    expect(html).toContain('data-testid="shift-cup-feedback"');
+    expect(state.observeQueryOptions).toHaveBeenCalledWith(expect.objectContaining({
+      refetchInterval: 20_000, refetchIntervalInBackground: false,
+    }));
     expect(form(html).match(/type="number"/g)).toHaveLength(4);
     expect(form(html).match(/disabled=""/g)).toHaveLength(5);
     expect(html).toContain("Consultando conteo manual");
@@ -152,6 +160,8 @@ describe("mounted manual shift form", () => {
       new URL("../components/ShiftCupCountsPanel.tsx", import.meta.url),
       "utf8"
     );
+    expect(source).toContain("pauseRefresh = formFocused || activeDraft !== null");
+    expect(source).toContain("refetchInterval: pauseRefresh ? false : 20_000");
     const tree = ts.createSourceFile(
       "ShiftCupCountsPanel.tsx",
       source,
